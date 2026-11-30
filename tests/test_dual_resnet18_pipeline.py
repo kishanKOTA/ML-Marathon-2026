@@ -13,13 +13,38 @@ import numpy as np  # calibration toy data
 import pandas as pd  # empty labels table
 import pytest  # parametrize, skip
 import torch  # tensors
+import torch.nn.functional as F  # reference cross-entropy for dual_loss tests
 from PIL import Image  # synthetic image without EXIF
 
-from models.dual_resnet18.constants import ANTLERED, ANTLERLESS, YOUNG  # label conventions
-from models.dual_resnet18.cropping import IMAGENET_MEAN_UINT8, jitter_bbox, square_crop, square_window  # under test
-from models.dual_resnet18.dataset import ROOT, DualDeerDataset, encode_month, load_config  # under test
+from models.dual_resnet18.constants import (  # label conventions
+    ANTLERED,
+    ANTLERLESS,
+    YOUNG,
+)
+from models.dual_resnet18.cropping import (  # under test
+    IMAGENET_MEAN_UINT8,
+    jitter_bbox,
+    square_crop,
+    square_window,
+)
+from models.dual_resnet18.dataset import (  # under test
+    ROOT,
+    DualDeerDataset,
+    Equalize,
+    build_crop_transform,
+    encode_month,
+    is_grayscale,
+    load_config,
+)
 from models.dual_resnet18.evaluate import expected_calibration_error  # under test
-from models.dual_resnet18.inference import constrained_prediction, jobs_from_folder  # under test
+from models.dual_resnet18.inference import (  # under test
+    constrained_prediction,
+    jobs_from_folder,
+)
+from models.dual_resnet18.losses import (  # under test
+    dual_loss,
+    inverse_frequency_weights,
+)
 
 W, H = 1600, 1200
 
@@ -192,3 +217,149 @@ def test_no_antlered_young_in_labels() -> None:
     """The hard constraint assumes antlered + young never occurs in the ground truth."""
     df = DualDeerDataset(split='train', config=CONFIG).df
     assert not ((df['age_label'] == YOUNG) & (df['antler_label'] == ANTLERED)).any()
+
+
+def _toy_logits_and_labels() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Small fixed batch: (age_logits, antler_logits, age_y, antler_y), logits requiring grad."""
+    torch.manual_seed(0)
+    age_logits = torch.randn(6, 2, requires_grad=True)
+    antler_logits = torch.randn(6, 2, requires_grad=True)
+    return age_logits, antler_logits, torch.tensor([0, 1, 0, 0, 1, 0]), torch.tensor([1, 0, 0, 1, 0, 0])
+
+
+def test_inverse_frequency_weights() -> None:
+    """Balanced counts give ones; the rare class gets the larger weight, and N / (K * n_k) holds."""
+    assert torch.allclose(inverse_frequency_weights(counts=[50, 50]), torch.ones(2))
+    w = inverse_frequency_weights(counts=[300, 100])
+    assert torch.allclose(w, torch.tensor([400 / 600, 400 / 200]))
+
+
+@pytest.mark.parametrize('lam', [0.0, 1.0, 2.5])
+def test_dual_loss_is_weighted_sum_of_head_losses(lam: float) -> None:
+    """total = CE_age + lam * CE_antler, and the returned parts are the per-head CEs."""
+    age_logits, antler_logits, age_y, antler_y = _toy_logits_and_labels()
+    total, l_age, l_ant = dual_loss(
+        age_logits=age_logits, antler_logits=antler_logits, age_y=age_y, antler_y=antler_y, lam=lam
+    )
+    expected_age = F.cross_entropy(age_logits, age_y)
+    expected_ant = F.cross_entropy(antler_logits, antler_y)
+    assert torch.isclose(l_age, expected_age) and torch.isclose(l_ant, expected_ant)
+    assert torch.isclose(total, expected_age + lam * expected_ant)
+
+
+def test_dual_loss_uses_class_weights() -> None:
+    """Class weights go to the matching head (swapping them would change the result)."""
+    age_logits, antler_logits, age_y, antler_y = _toy_logits_and_labels()
+    age_w, ant_w = torch.tensor([0.5, 3.0]), torch.tensor([0.8, 1.5])
+    _, l_age, l_ant = dual_loss(
+        age_logits=age_logits, antler_logits=antler_logits, age_y=age_y, antler_y=antler_y,
+        age_weight=age_w, antler_weight=ant_w,
+    )
+    assert torch.isclose(l_age, F.cross_entropy(age_logits, age_y, weight=age_w))
+    assert torch.isclose(l_ant, F.cross_entropy(antler_logits, antler_y, weight=ant_w))
+
+
+def test_dual_loss_backprop_reaches_both_heads_and_parts_are_detached() -> None:
+    """One backward on total gives gradients to both heads' logits; the logged parts carry no graph."""
+    age_logits, antler_logits, age_y, antler_y = _toy_logits_and_labels()
+    total, l_age, l_ant = dual_loss(
+        age_logits=age_logits, antler_logits=antler_logits, age_y=age_y, antler_y=antler_y
+    )
+    total.backward()
+    assert age_logits.grad.abs().sum() > 0 and antler_logits.grad.abs().sum() > 0
+    assert not l_age.requires_grad and not l_ant.requires_grad
+
+
+def test_equalize_spreads_low_contrast_crop() -> None:
+    """A dark, low-contrast uint8 crop is stretched toward the full 0-255 range; off by default."""
+    torch.manual_seed(0)
+    dark = torch.randint(low=20, high=60, size=(3, 32, 32), dtype=torch.uint8)
+    off = build_crop_transform(train=False, aug={})
+    on = build_crop_transform(train=False, aug={}, equalize=True)
+    assert on(dark).std() > 2 * off(dark).std()
+    assert torch.equal(off(dark), build_crop_transform(train=False, aug={}, equalize=False)(dark))
+
+
+def test_inference_uses_same_equalize_setting_as_training() -> None:
+    """Preprocessing must match between DualDeerDataset (eval mode) and inference CropJobs."""
+    from models.dual_resnet18.inference import CropJobs  # inference-side transform
+
+    torch.manual_seed(0)
+    dark = torch.randint(low=20, high=60, size=(3, 32, 32), dtype=torch.uint8)
+    jobs = CropJobs(jobs=[], data_cfg={'equalize': True})
+    expected = build_crop_transform(train=False, aug={}, equalize=True)(dark)
+    assert torch.equal(jobs.transform(dark), expected)
+
+
+def _gray_and_color_crops() -> tuple[torch.Tensor, torch.Tensor]:
+    """A dark low-contrast gray crop with a padded (ImageNet-mean) strip, and a dark color crop."""
+    torch.manual_seed(0)
+    gray = torch.randint(low=20, high=60, size=(1, 64, 64), dtype=torch.uint8).expand(3, -1, -1).clone()
+    gray[:, :, :20] = torch.tensor(IMAGENET_MEAN_UINT8, dtype=torch.uint8).view(3, 1, 1)
+    color = torch.randint(low=20, high=60, size=(3, 64, 64), dtype=torch.uint8)
+    color[0] += 30
+    return gray, color
+
+
+def test_is_grayscale_ignores_padding() -> None:
+    """A gray crop stays gray despite a colored padding strip; a color crop is not gray."""
+    gray, color = _gray_and_color_crops()
+    assert is_grayscale(image=gray)
+    assert not is_grayscale(image=color)
+
+
+@pytest.mark.parametrize('mode', ['global_night', 'clahe_night'])
+def test_night_only_equalize_leaves_day_crops_untouched(mode: str) -> None:
+    """Night-only modes change gray crops and return color crops unchanged."""
+    gray, color = _gray_and_color_crops()
+    eq = Equalize(mode=mode)
+    assert torch.equal(eq(color), color)
+    assert not torch.equal(eq(gray), gray)
+
+
+def test_clahe_boosts_contrast_and_keeps_gray_gray() -> None:
+    """CLAHE raises contrast of a gray crop and its output stays exactly gray (R == G == B)."""
+    gray, _ = _gray_and_color_crops()
+    out = Equalize(mode='clahe')(gray)
+    assert out.dtype == torch.uint8 and out.shape == gray.shape
+    assert out[:, :, 20:].float().std() > 1.5 * gray[:, :, 20:].float().std()
+    assert torch.equal(out[0], out[1]) and torch.equal(out[0], out[2])
+
+
+def test_clahe_on_color_crop_keeps_dominant_channel() -> None:
+    """CLAHE on color crops works on lightness only, so a red-tinted crop stays red-dominant."""
+    _, color = _gray_and_color_crops()
+    out = Equalize(mode='clahe')(color).float().mean(dim=(1, 2))
+    assert out[0] > out[1] and out[0] > out[2]
+
+
+def test_unknown_equalize_mode_raises() -> None:
+    """Typos in the config fail loudly instead of silently disabling equalization."""
+    with pytest.raises(ValueError):
+        Equalize(mode='clahee')
+
+
+def test_binary_f1_matches_sklearn() -> None:
+    """The fast F1 used in the bootstrap equals sklearn's class-1 F1, including the no-positives case."""
+    from sklearn.metrics import f1_score  # reference implementation
+
+    from scripts.compare_dual_runs import binary_f1  # under test
+
+    rng = np.random.default_rng(0)
+    for _ in range(20):
+        y, p = rng.integers(0, 2, 50), rng.integers(0, 2, 50)
+        assert binary_f1(y_true=y, y_pred=p) == pytest.approx(f1_score(y, p, zero_division=0))
+    zeros = np.zeros(10, dtype=int)
+    assert binary_f1(y_true=zeros, y_pred=zeros) == 0.0
+
+
+def test_paired_bootstrap_ci_identical_and_clearly_better() -> None:
+    """Same predictions give exactly [0, 0]; a perfect run vs a coin-flip run gives an interval above 0."""
+    from scripts.compare_dual_runs import paired_bootstrap_ci  # under test
+
+    rng = np.random.default_rng(1)
+    y = rng.integers(0, 2, 200)
+    noisy = np.where(rng.random(200) < 0.5, y, 1 - y)
+    assert paired_bootstrap_ci(y_true=y, pred_a=noisy, pred_b=noisy, n_boot=200) == (0.0, 0.0)
+    lo, hi = paired_bootstrap_ci(y_true=y, pred_a=noisy, pred_b=y, n_boot=200)
+    assert 0 < lo <= hi

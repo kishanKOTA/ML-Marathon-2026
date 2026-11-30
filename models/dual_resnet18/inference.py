@@ -43,7 +43,10 @@ from models.dual_resnet18.dataset import (  # config, month encoding, eval trans
     load_config,
     month_from_exif,
 )
-from models.dual_resnet18.detect import load_megadetector, resolve_boxes  # box source per image
+from models.dual_resnet18.detect import (  # box source per image
+    load_megadetector,
+    resolve_boxes,
+)
 from models.dual_resnet18.model import DualResNet18  # user-implemented model
 
 IMAGE_SUFFIXES = {'.jpg', '.jpeg', '.png'}
@@ -112,7 +115,7 @@ class CropJobs(Dataset):
         """
         self.jobs = jobs
         self.data_cfg = data_cfg
-        self.transform = build_crop_transform(train=False, aug={})
+        self.transform = build_crop_transform(train=False, aug={}, equalize=data_cfg.get('equalize', False))
 
     def __len__(self) -> int:
         """Number of crops."""

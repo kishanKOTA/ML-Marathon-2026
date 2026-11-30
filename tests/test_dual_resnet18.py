@@ -74,3 +74,23 @@ def test_month_input_changes_outputs(model: DualResNet18, batch: tuple) -> None:
         age_jan, ant_jan = model(images, jan)
         age_jul, ant_jul = model(images, jul)
     assert not torch.allclose(age_jan, age_jul) or not torch.allclose(ant_jan, ant_jul)
+
+
+def test_freeze_backbone_leaves_month_mlp_and_heads_trainable(model: DualResNet18) -> None:
+    """Heads-only warmup: freeze_backbone() must not freeze the month MLP or the heads."""
+    model.freeze_backbone()
+    assert not any(p.requires_grad for p in model.backbone.parameters())
+    rest = [p for n, p in model.named_parameters() if not n.startswith('backbone.')]
+    assert rest and all(p.requires_grad for p in rest)
+    model.unfreeze_backbone()
+    assert all(p.requires_grad for p in model.parameters())
+
+
+def test_checkpoint_loads_into_unpretrained_model(model: DualResNet18) -> None:
+    """inference.py rebuilds with pretrained=False and loads the trained state_dict: layer names must match.
+
+    Uses the pretrained=False fixture as the 'trained' model to avoid downloading ImageNet weights; this
+    holds as long as `pretrained` only changes the weights, never the architecture.
+    """
+    fresh = DualResNet18(n_age=2, n_antler=2, month_dim=2, month_hidden=16, pretrained=False)
+    fresh.load_state_dict(model.state_dict())

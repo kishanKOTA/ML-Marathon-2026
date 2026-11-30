@@ -14,6 +14,7 @@ image_size = 224
 crop_method = "square"   # "square" | "letterbox" (stub)
 margin = 0.15            # context around the box, as a fraction of its longer side
 use_month = true         # false feeds [0, 0] for every image
+equalize = false         # contrast preprocessing, train AND inference: false | true/"global" | "clahe" | "global_night" | "clahe_night" (dataset.Equalize)
 gt_jitter = true         # train only: randomly shift/scale the GT box before cropping for robustness
 jitter_shift = 0.10
 jitter_scale = 0.15
@@ -33,6 +34,7 @@ pretrained = true
 
 [train]                  # read by your train.py (handoff defaults)
 batch_size = 64
+num_workers = 4          # parallel image decoding/cropping; 0 = main process only (easier debugging)
 epochs = 30
 optimizer = "adamw"
 lr_heads = 0.001         # age/antler heads + month MLP (higher learning rate to adjust)

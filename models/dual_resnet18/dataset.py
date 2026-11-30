@@ -3,7 +3,7 @@
 Input:  config (configs/*.toml), the shared split CSV (data/processed/split_tagged.csv, one row per
         image with normalized bbox, labels, month, camera, and tags), and a split name
 Output: one dict per image:
-            image         float32 (3, S, S)  square crop around the GT box, ImageNet-normalized
+            image         float32 (3, S, S)  square crop around the GT box, ImageNet-normalized. Dimensions (Channels, Height, Width) where H=W (square)
             month         float32 (2,)       [sin, cos] of the capture month, or [0, 0] if unknown/disabled
             age_label     int64 ()           0 adult, 1 young
             antler_label  int64 ()           0 antlerless, 1 antlered
@@ -20,6 +20,7 @@ import tomllib  # read configs
 from datetime import datetime  # parse EXIF timestamps
 from pathlib import Path  # filesystem paths
 
+import cv2  # CLAHE and RGB <-> LAB conversion
 import pandas as pd  # read split csv
 import torch  # tensors
 from PIL import Image  # EXIF month for images without a CSV row
@@ -28,13 +29,20 @@ from torchvision.io import ImageReadMode, decode_image  # fast JPEG -> uint8 ten
 from torchvision.transforms import v2  # augmentation + normalization
 
 from models.dual_resnet18.constants import AGE_MAP, ANTLER_MAP  # label conventions
-from models.dual_resnet18.cropping import crop, jitter_bbox  # shared square crop
-from scripts.transforms import IMAGENET_MEAN, IMAGENET_STD  # team's normalization constants
+from models.dual_resnet18.cropping import (  # shared square crop + pad color
+    IMAGENET_MEAN_UINT8,
+    crop,
+    jitter_bbox,
+)
+from scripts.transforms import (  # team's normalization constants
+    IMAGENET_MEAN,
+    IMAGENET_STD,
+)
 
 ROOT = Path(__file__).resolve().parents[2]
 CONFIG_DIR = Path(__file__).resolve().parent / "configs"
-EXIF_IFD = 0x8769
-EXIF_DATETIME_ORIGINAL = 36867
+EXIF_IFD = 0x8769 # EXIF date ID to look for
+EXIF_DATETIME_ORIGINAL = 36867 
 SPLITS = ('train', 'val', 'test')
 
 
@@ -101,7 +109,69 @@ def month_from_exif(path: Path) -> int | None:
     return datetime.strptime(stamp.strip('\x00'), '%Y:%m:%d %H:%M:%S').month
 
 
-def build_crop_transform(train: bool, aug: dict) -> v2.Compose:
+def is_grayscale(image: torch.Tensor, min_frac: float = 0.8) -> bool:
+    """Whether a uint8 (3, H, W) crop is gray (night IR): most of its pixels have R == G == B.
+
+    Computed from pixels rather than the split CSV's day_night tag so it also works on unseen images.
+    Pixels equal to the crop's padding color (IMAGENET_MEAN_UINT8, not gray) are ignored. On train + val
+    crops this matches the CSV tag exactly: night crops have >= 0.96 gray pixels, day crops <= 0.63.
+
+    Args:
+        image: uint8 (3, H, W) tensor.
+        min_frac: Fraction of non-padding pixels that must be exactly gray.
+
+    Returns:
+        True if the crop is grayscale.
+    """
+    pad = torch.tensor(IMAGENET_MEAN_UINT8, dtype=image.dtype).view(3, 1, 1)
+    real = ~(image == pad).all(dim=0)
+    gray = (image[0] == image[1]) & (image[0] == image[2])
+    return bool((gray & real).sum() >= min_frac * real.sum().clamp(min=1))
+
+
+class Equalize:
+    """Contrast preprocessing on a uint8 (3, S, S) crop, applied identically at train and inference time."""
+
+    def __init__(self, mode: bool | str, clip_limit: float = 2.0, tiles: int = 8) -> None:
+        """Pick the method.
+
+        Args:
+            mode: 'global' (or True) equalizes each channel's histogram over the whole crop. 'clahe' is
+                Contrast Limited Adaptive Histogram Equalization (Zuiderveld 1994): equalizes each tile of a
+                tiles x tiles grid separately, caps how much any gray level can be stretched (clip_limit) so
+                flat regions' noise isn't amplified, and blends neighboring tiles. Applied to the L
+                (lightness) channel of LAB for color crops so colors don't shift. A '_night' suffix
+                ('global_night', 'clahe_night') applies it only to grayscale (night IR) crops.
+            clip_limit: CLAHE contrast cap (OpenCV's usual default 2.0).
+            tiles: CLAHE grid size per side (8 -> 28 px tiles on a 224 px crop).
+
+        Raises:
+            ValueError: If mode is unknown.
+        """
+        mode = 'global' if mode is True else str(mode)
+        self.night_only = mode.endswith('_night')
+        self.method = mode.removesuffix('_night')
+        if self.method not in ('global', 'clahe'):
+            raise ValueError(f"equalize must be false, true, 'global', 'clahe', or one with '_night', got '{mode}'")
+        self.clip_limit = clip_limit
+        self.tiles = tiles
+
+    def __call__(self, image: torch.Tensor) -> torch.Tensor:
+        """Equalize a uint8 (3, S, S) crop (returned unchanged for day crops in night-only mode)."""
+        gray = is_grayscale(image=image)
+        if self.night_only and not gray:
+            return image
+        if self.method == 'global':
+            return v2.functional.equalize(image)
+        clahe = cv2.createCLAHE(clipLimit=self.clip_limit, tileGridSize=(self.tiles, self.tiles))
+        if gray:
+            return torch.from_numpy(clahe.apply(image[0].contiguous().numpy())).expand(3, -1, -1).contiguous()
+        lab = cv2.cvtColor(image.permute(1, 2, 0).contiguous().numpy(), cv2.COLOR_RGB2LAB)
+        lab[..., 0] = clahe.apply(lab[..., 0])
+        return torch.from_numpy(cv2.cvtColor(lab, cv2.COLOR_LAB2RGB)).permute(2, 0, 1).contiguous()
+
+
+def build_crop_transform(train: bool, aug: dict, equalize: bool | str = False) -> v2.Compose:
     """Augmentation (train only) + normalization, applied after cropping.
 
     No vertical flip (a deer is never upside down on a trail cam) and no hue/saturation jitter
@@ -111,11 +181,14 @@ def build_crop_transform(train: bool, aug: dict) -> v2.Compose:
     Args:
         train: Whether to add random augmentation.
         aug: The config's [augment] table.
+        equalize: Contrast-equalize the uint8 crop first (preprocessing, not augmentation: applied
+            identically at train and inference time). False = off; otherwise a mode for Equalize
+            (True/'global', 'clahe', 'global_night', 'clahe_night'). Boosts contrast on dark/flat night IR crops.
 
     Returns:
         Transform from a uint8 (3, S, S) crop to a normalized float32 (3, S, S) tensor.
     """
-    steps: list[v2.Transform] = []
+    steps: list = [Equalize(mode=equalize)] if equalize else []
     if train:
         steps += [
             v2.RandomHorizontalFlip(p=0.5),
@@ -145,19 +218,20 @@ class DualDeerDataset(Dataset):
             raise ValueError(f"split must be one of {SPLITS}, got '{split}'")
         df = pd.read_csv(ROOT / config['paths']['split'])
         df = df[df['split'] == split].reset_index(drop=True)
-        df['age_label'] = df['age_status'].map(AGE_MAP)
+        df['age_label'] = df['age_status'].map(AGE_MAP) # Maps ADULT, YOUNG = 0, 1
         if df['age_label'].isna().any():
             raise ValueError(f"unmapped age labels: {df.loc[df['age_label'].isna(), 'age_status'].unique()}")
-        df['antler_label'] = df['antler_status'].map(ANTLER_MAP)
+        df['antler_label'] = df['antler_status'].map(ANTLER_MAP) # Maps ANTLERLESS, ANTLERED = 0, 1
         if df['antler_label'].isna().any():
             raise ValueError(f"unmapped antler labels: {df.loc[df['antler_label'].isna(), 'antler_status'].unique()}")
 
         self.df = df
         self.data_cfg = config['data']
-        self.n_antler = config['model']['n_antler']
         self.img_dir = ROOT / config['paths']['images']
         self.train = split == 'train' if train is None else train
-        self.transform = build_crop_transform(train=self.train, aug=config['augment'])
+        self.transform = build_crop_transform(
+            train=self.train, aug=config['augment'], equalize=config['data'].get('equalize', False)
+        )
         self.rng = random.Random(config['data']['seed'])
 
     def __len__(self) -> int:
@@ -168,11 +242,11 @@ class DualDeerDataset(Dataset):
         """Label counts per head, e.g. for inverse-frequency class weights.
 
         Returns:
-            {'age': [n_adult, n_young], 'antler': [n_antlerless, n_antlered, ...]} up to n_antler.
+            {'age': [n_adult, n_young], 'antler': [n_antlerless, n_antlered]}.
         """
         return {
             'age': self.df['age_label'].value_counts().reindex(range(2), fill_value=0).tolist(),
-            'antler': self.df['antler_label'].value_counts().reindex(range(self.n_antler), fill_value=0).tolist(),
+            'antler': self.df['antler_label'].value_counts().reindex(range(2), fill_value=0).tolist(),
         }
 
     def __getitem__(self, idx: int) -> dict:
