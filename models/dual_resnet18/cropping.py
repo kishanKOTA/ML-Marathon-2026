@@ -15,7 +15,7 @@ import random  # bbox jitter augmentation
 import torch  # tensor canvas for padding
 from torchvision.transforms.v2 import functional as tvf  # antialiased resize
 
-IMAGENET_MEAN_UINT8 = (124, 116, 104)
+IMAGENET_MEAN_UINT8 = (124, 116, 104) # Mean comes from Kishan's scripts/transforms.py
 CROP_METHODS = ('square', 'letterbox')
 
 Box = tuple[float, float, float, float]
@@ -40,12 +40,12 @@ def square_window(img_w: int, img_h: int, bbox: Box, margin: float) -> tuple[int
         side is larger than the image.
     """
     x, y, w, h = bbox
-    bx0 = math.floor(max(x, 0.0) * img_w)
-    by0 = math.floor(max(y, 0.0) * img_h)
-    bx1 = math.ceil(min(x + w, 1.0) * img_w)
-    by1 = math.ceil(min(y + h, 1.0) * img_h)
-    longest = max(bx1 - bx0, by1 - by0, 1)
-    side = max(math.ceil(longest * (1 + margin)), longest + 2)
+    bx0 = math.floor(max(x, 0.0) * img_w) # Top left corner x coordinate OR edge
+    by0 = math.floor(max(y, 0.0) * img_h) # Top left corner y coordinate OR edge
+    bx1 = math.ceil(min(x + w, 1.0) * img_w) # Bottom right corner x coordinate (= x + w) OR edge
+    by1 = math.ceil(min(y + h, 1.0) * img_h) # Bottom right corner y coordinate (= y + h) OR edge
+    longest = max(bx1 - bx0, by1 - by0, 1) # Longest side to define square
+    side = max(math.ceil(longest * (1 + margin)), longest + 2) # Define side at least 2 px larger than the box to avoid rounding cutting the box
 
     def clamp_start(center: float, size: int) -> int:
         lo, hi = min(0, size - side), max(0, size - side)
