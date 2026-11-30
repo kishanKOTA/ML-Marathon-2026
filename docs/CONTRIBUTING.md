@@ -46,6 +46,8 @@ Agents may edit freely inside a `models/<model>/` owned by the branch owner and 
 
 **No AI-generated model code.** Each member writes their own architecture, training loop, and loss/optimizer setup. Agents may explain, review, and debug code in `models/*`, and may help with shared plumbing (data pipeline, metrics).
 
+UPDATE: We waived this restriction, closer to the end of the marathon, to help finish implementation. Core learning opportunities from implementation are still strongly encouraged to do my hand (AI can save those for us to do).
+
 ## Data
 
 Never commit data. Run `uv run scripts/fetch_data.py` then `uv run scripts/make_split.py` (credential setup in `README.md`, layout in `docs/DATA_SETUP.md`). Write derived data to `data/processed/` and document how to regenerate it in the script's docstring.
