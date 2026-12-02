@@ -1,24 +1,31 @@
 """Where each crop's box comes from: the GT box when the image has one, else a fallback.
 
-Input:  an image path, its GT box (or None), and the config's [detect] table
-Output: a list of detections, one per deer to classify:
+Input:  a folder of images, their GT boxes (or None), and the config's [detect] table
+Output: a list of detections per image, one per deer to classify:
             {'bbox': normalized [x, y, w, h], 'conf': float, 'source': 'gt' | 'megadetector' | 'full_frame',
-             'no_detection': bool}
+             'no_detection': bool, 'detection_rank': int (0 = highest confidence in the image)}
 
 Fallback for unseen images (no GT row):
     'megadetector': run MegaDetector, keep 'animal' boxes above md_threshold (one crop each); if none,
                     use the full frame with no_detection = True.
     'full_frame':   always the full frame (no detector needed).
 
-MegaDetector is optional and NOT a project dependency (the team ruled out off-the-shelf detectors for
-the main pipeline). To use it: `uv add megadetector` (ask the team first; it is a shared-file change).
-The GT boxes in the CSV have bbox_confidence 0.95-0.99, so they very likely already come from
-MegaDetector; for the labeled data nothing changes.
+Why MegaDetector runs in a subprocess: MDv5 weights are pickled YOLOv5 objects that import a top-level
+`models` package (models.common, models.yolo). This repo's own `models/` folder shadows it, so the
+detector can't be loaded from inside our code. The subprocess runs MegaDetector's batch CLI with its
+working directory outside the repo, writes the standard MegaDetector batch JSON, and we read boxes back.
+
+The CSV GT boxes are MDv5a output: on 20 test images MDv5a's top animal box matched the GT box with
+IoU 1.00 and the same confidence, so MegaDetector at inference reproduces the training-time crops.
 """
 
-from pathlib import Path  # image paths
-
-from PIL import Image  # MegaDetector takes a PIL image
+import json  # MegaDetector batch output
+import os  # environment for the subprocess
+import subprocess  # run MegaDetector outside the repo's import path
+import sys  # current interpreter, so the subprocess uses the same venv
+import tempfile  # working directory outside the repo
+import time  # detection time
+from pathlib import Path  # image and output paths
 
 from models.dual_resnet18.cropping import Box  # normalized box type
 
@@ -26,56 +33,76 @@ FULL_FRAME: Box = (0.0, 0.0, 1.0, 1.0)
 MD_ANIMAL_CATEGORY = '1'
 
 
-def load_megadetector(model_name: str) -> object:
-    """Load a MegaDetector model (downloads weights on first use).
+def run_megadetector(folder: Path, model_name: str, threshold: float, out_json: Path) -> float:
+    """Run MegaDetector's batch CLI on every image in a folder (not recursive).
 
     Args:
-        model_name: e.g. 'MDV5A'.
+        folder: Folder of images.
+        model_name: e.g. 'MDV5A' (weights download on first use).
+        threshold: Minimum confidence written to the JSON.
+        out_json: Where to write the MegaDetector batch JSON.
 
     Returns:
-        A detector exposing generate_detections_one_image().
+        Wall-clock seconds spent in the subprocess (includes loading the detector).
     """
-    from megadetector.detection.run_detector import load_detector  # optional dependency, see module docstring
+    out_json.parent.mkdir(parents=True, exist_ok=True)
+    env = {k: v for k, v in os.environ.items() if k != 'PYTHONPATH'}
+    cmd = [
+        sys.executable,
+        '-m',
+        'megadetector.detection.run_detector_batch',
+        model_name,
+        str(folder.resolve()),
+        str(out_json.resolve()),
+        '--threshold',
+        str(threshold),
+        '--quiet',
+    ]
+    start = time.perf_counter()
+    subprocess.run(cmd, cwd=tempfile.gettempdir(), env=env, check=True)
+    return time.perf_counter() - start
 
-    return load_detector(model_name)
 
-
-def megadetector_boxes(detector: object, path: Path, threshold: float) -> list[dict]:
-    """Run MegaDetector on one image and keep animal boxes above the threshold.
+def load_md_detections(md_json: Path, threshold: float) -> dict[str, list[dict]]:
+    """Read animal boxes above the threshold from a MegaDetector batch JSON.
 
     Args:
-        detector: From load_megadetector.
-        path: Image path.
+        md_json: Output of run_megadetector (or any MegaDetector batch JSON).
         threshold: Minimum detection confidence.
 
     Returns:
-        Detections (see module docstring), highest confidence first.
+        Image filename -> detections (see module docstring), highest confidence first. Images
+        MegaDetector failed on map to an empty list.
     """
-    with Image.open(path) as img:
-        result = detector.generate_detections_one_image(img.convert('RGB'), path.name, detection_threshold=threshold)
-    animals = [d for d in result['detections'] if d['category'] == MD_ANIMAL_CATEGORY and d['conf'] >= threshold]
-    animals.sort(key=lambda d: d['conf'], reverse=True)
-    return [
-        {'bbox': tuple(d['bbox']), 'conf': d['conf'], 'source': 'megadetector', 'no_detection': False} for d in animals
-    ]
+    with open(md_json) as f:
+        images = json.load(f)['images']
+    out = {}
+    for im in images:
+        animals = [
+            d for d in im.get('detections') or [] if d['category'] == MD_ANIMAL_CATEGORY and d['conf'] >= threshold
+        ]
+        animals.sort(key=lambda d: d['conf'], reverse=True)
+        out[Path(im['file']).name] = [
+            {'bbox': tuple(d['bbox']), 'conf': d['conf'], 'source': 'megadetector', 'no_detection': False}
+            for d in animals
+        ]
+    return out
 
 
-def resolve_boxes(path: Path, gt_bbox: Box | None, detect_cfg: dict, detector: object | None) -> list[dict]:
+def resolve_boxes(gt_bbox: Box | None, md_dets: list[dict] | None) -> list[dict]:
     """Pick the boxes to classify for one image.
 
     Args:
-        path: Image path.
         gt_bbox: The image's GT box, or None if it has no CSV row.
-        detect_cfg: The config's [detect] table.
-        detector: Loaded MegaDetector, or None when fallback is 'full_frame'.
+        md_dets: The image's MegaDetector detections, or None when the fallback is 'full_frame'.
 
     Returns:
         One or more detections (see module docstring).
     """
     if gt_bbox is not None:
-        return [{'bbox': gt_bbox, 'conf': float('nan'), 'source': 'gt', 'no_detection': False}]
-    if detect_cfg['fallback'] == 'megadetector':
-        boxes = megadetector_boxes(detector=detector, path=path, threshold=detect_cfg['md_threshold'])
-        if boxes:
-            return boxes
-    return [{'bbox': FULL_FRAME, 'conf': float('nan'), 'source': 'full_frame', 'no_detection': True}]
+        dets = [{'bbox': gt_bbox, 'conf': float('nan'), 'source': 'gt', 'no_detection': False}]
+    elif md_dets:
+        dets = md_dets
+    else:
+        dets = [{'bbox': FULL_FRAME, 'conf': float('nan'), 'source': 'full_frame', 'no_detection': True}]
+    return [d | {'detection_rank': rank} for rank, d in enumerate(dets)]

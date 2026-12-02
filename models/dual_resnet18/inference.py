@@ -2,7 +2,7 @@
 
 Input:  a trained DualResNet18 checkpoint (state_dict) + config, and either a split of the shared CSV
         (GT boxes) or a folder of images (GT box if the filename is in the CSV, else the [detect] fallback)
-Output: CSV, one row per crop: filename, bbox, detection_conf, crop_source, no_detection, month,
+Output: CSV, one row per crop: filename, bbox, detection_conf, crop_source, no_detection, detection_rank, month,
         label, prob, the three valid joint probabilities, raw per-head probabilities, antler_status,
         removed_mass, needs_review, age_pred, antler_pred
 
@@ -14,6 +14,9 @@ If the antler head is unsure, only the age result is used.
 Usage (from the repo root):
     uv run python -m models.dual_resnet18.inference --split val
     uv run python -m models.dual_resnet18.inference --images path/to/folder --config default.toml
+    uv run python -m models.dual_resnet18.inference --images path/to/folder --detections md.json  # reuse boxes
+
+For one prediction per image, keep rows with detection_rank == 0 (the highest-confidence box).
 """
 
 import argparse  # CLI flags
@@ -44,8 +47,9 @@ from models.dual_resnet18.dataset import (  # config, month encoding, eval trans
     month_from_exif,
 )
 from models.dual_resnet18.detect import (  # box source per image
-    load_megadetector,
+    load_md_detections,
     resolve_boxes,
+    run_megadetector,
 )
 from models.dual_resnet18.model import DualResNet18  # user-implemented model
 
@@ -154,19 +158,25 @@ def jobs_from_split(split_df: pd.DataFrame, img_dir: Path) -> list[dict]:
             'conf': r.bbox_confidence,
             'source': 'gt',
             'no_detection': False,
+            'detection_rank': 0,
             'month': int(r.month) if pd.notna(r.month) else None,
         }
         for r in split_df.itertuples()
     ]
 
 
-def jobs_from_folder(folder: Path, split_df: pd.DataFrame, detect_cfg: dict) -> list[dict]:
+def jobs_from_folder(
+    folder: Path, split_df: pd.DataFrame, detect_cfg: dict, md_json: Path | None = None, run_md: bool = True
+) -> list[dict]:
     """Jobs for every image in a folder: GT box + CSV month when known, else fallback box + EXIF month.
 
     Args:
         folder: Folder of images.
         split_df: Full split CSV (any split), used to look up GT boxes and months by filename.
         detect_cfg: The config's [detect] table.
+        md_json: MegaDetector batch JSON path (needed when the fallback is 'megadetector' and some image
+            has no CSV row).
+        run_md: True runs MegaDetector and writes md_json; False reads an existing md_json.
 
     Returns:
         Job dicts (see CropJobs), possibly several per image.
@@ -174,7 +184,14 @@ def jobs_from_folder(folder: Path, split_df: pd.DataFrame, detect_cfg: dict) -> 
     known = split_df.set_index('filename')
     paths = sorted(p for p in folder.iterdir() if p.suffix.lower() in IMAGE_SUFFIXES)
     needs_detector = detect_cfg['fallback'] == 'megadetector' and any(p.name not in known.index for p in paths)
-    detector = load_megadetector(model_name=detect_cfg['md_model']) if needs_detector else None
+    md_dets = None
+    if needs_detector:
+        if run_md:
+            seconds = run_megadetector(
+                folder=folder, model_name=detect_cfg['md_model'], threshold=detect_cfg['md_threshold'], out_json=md_json
+            )
+            print(f"MegaDetector: {len(paths)} images in {seconds:.1f} s incl. model load -> {md_json}")
+        md_dets = load_md_detections(md_json=md_json, threshold=detect_cfg['md_threshold'])
 
     jobs = []
     for path in paths:
@@ -184,7 +201,8 @@ def jobs_from_folder(folder: Path, split_df: pd.DataFrame, detect_cfg: dict) -> 
             month = int(r['month']) if pd.notna(r['month']) else None
         else:
             gt_bbox, month = None, month_from_exif(path=path)
-        for det in resolve_boxes(path=path, gt_bbox=gt_bbox, detect_cfg=detect_cfg, detector=detector):
+        image_dets = md_dets.get(path.name, []) if md_dets is not None else None
+        for det in resolve_boxes(gt_bbox=gt_bbox, md_dets=image_dets):
             jobs.append({'filename': path.name, 'path': path, 'month': month} | det)
     return jobs
 
@@ -228,13 +246,16 @@ def predict(model: DualResNet18, jobs: list[dict], config: dict, device: torch.d
     """
     inf = config['inference']
     loader = DataLoader(CropJobs(jobs=jobs, data_cfg=config['data']), batch_size=inf['batch_size'], shuffle=False)
-    rows, model_seconds, i = [], 0.0, 0
+    rows, model_seconds, timed_crops, i = [], 0.0, 0, 0
+    wall_start = time.perf_counter()
     with torch.no_grad():
-        for images, months in loader:
+        for batch_idx, (images, months) in enumerate(loader):
             start = time.perf_counter()
             age_logits, antler_logits = model(images.to(device), months.to(device))
             p_age_batch, p_ant_batch = age_logits.softmax(dim=1).cpu(), antler_logits.softmax(dim=1).cpu()
-            model_seconds += time.perf_counter() - start
+            if batch_idx > 0 or len(loader) == 1:  # first batch is warm-up (CUDA init, cuDNN autotune)
+                model_seconds += time.perf_counter() - start
+                timed_crops += len(images)
             for p_age, p_ant in zip(p_age_batch, p_ant_batch, strict=True):
                 job = jobs[i]
                 x, y, w, h = job['bbox']
@@ -254,12 +275,18 @@ def predict(model: DualResNet18, jobs: list[dict], config: dict, device: torch.d
                         'detection_conf': job['conf'],
                         'crop_source': job['source'],
                         'no_detection': job['no_detection'],
+                        'detection_rank': job['detection_rank'],
                         'month': job['month'],
                     }
                     | pred
                 )
                 i += 1
-    print(f"{len(rows)} crops, model time {1000 * model_seconds / max(len(rows), 1):.2f} ms/crop on {device}")
+    wall_seconds = time.perf_counter() - wall_start
+    print(
+        f"{len(rows)} crops on {device}: model {1000 * model_seconds / max(timed_crops, 1):.2f} ms/crop "
+        f"(warm-up batch excluded), end-to-end {1000 * wall_seconds / max(len(rows), 1):.2f} ms/crop "
+        "(decode + crop + model, excludes MegaDetector)"
+    )
     return pd.DataFrame(rows)
 
 
@@ -271,15 +298,29 @@ def main() -> None:
     source.add_argument('--split', default='test', choices=['train', 'val', 'test'])
     source.add_argument('--images', type=Path, help='folder of images to predict instead of a split')
     parser.add_argument(
+        '--detections', type=Path, help='existing MegaDetector batch JSON for --images (skips running MegaDetector)'
+    )
+    parser.add_argument(
         '--out', type=Path, help='output CSV (default: <run_dir>/<run_name>_<split|folder>_predictions.csv)'
     )
     args = parser.parse_args()
 
     config = load_config(name=args.config)
-    split_df = pd.read_csv(ROOT / config['paths']['split'])
+    split_path = ROOT / config['paths']['split']
+    if args.images is not None and not split_path.exists():
+        print(f"No split CSV at {split_path}: treating every image as unseen")
+        split_df = pd.DataFrame(columns=['filename'])
+    else:
+        split_df = pd.read_csv(split_path)
     if args.images is not None:
-        jobs = jobs_from_folder(folder=args.images, split_df=split_df, detect_cfg=config['detect'])
         tag = args.images.name
+        jobs = jobs_from_folder(
+            folder=args.images,
+            split_df=split_df,
+            detect_cfg=config['detect'],
+            md_json=args.detections or config['run_dir'] / f"megadetector_{tag}.json",
+            run_md=args.detections is None,
+        )
     else:
         subset = split_df[split_df['split'] == args.split]
         jobs = jobs_from_split(split_df=subset, img_dir=ROOT / config['paths']['images'])

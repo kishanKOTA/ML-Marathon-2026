@@ -15,7 +15,7 @@ Shared step-by-step guide, label rule, and resources: `models/README.md`. Design
 | `constants.py` | Fixed class order (team rule: age 0 adult / 1 young; antler 0 antlerless / 1 antlered) | Claude |
 | `cropping.py` | Square crop around a box, shifted inward at edges, padded with the ImageNet mean when larger than the image | Claude |
 | `dataset.py` | `DualDeerDataset`: GT-box crop + `[sin, cos]` month + both labels + metadata; `encode_month`, `month_from_exif` | Claude |
-| `detect.py` | Box per image: GT box if known, else MegaDetector (optional) or full frame | Claude |
+| `detect.py` | Box per image: GT box if known, else MegaDetector (run as a subprocess) or full frame | Claude |
 | `model.py` | `DualResNet18`: **skeleton with TODOs** | **Lucas** |
 | `losses.py` | Class weights (Claude) and `dual_loss`, `L = L_age + lam * L_antler` (**Lucas**) | Claude + **Lucas** |
 | `train.py` | Training loop: two-lr AdamW, cosine, backbone warmup freeze, early stop on mean val macro-F1, per-epoch CSV log | Claude (team waived the rule near the deadline, see `docs/CONTRIBUTING.md`) |
@@ -45,7 +45,10 @@ uv run python -m models.dual_resnet18.train                          # full trai
 uv run python -m models.dual_resnet18.inference --split val          # -> logs/runs/dual_resnet18/default_val_predictions.csv
 uv run python -m models.dual_resnet18.evaluate logs/runs/dual_resnet18/default_val_predictions.csv
 uv run python -m models.dual_resnet18.inference --images some/folder # unseen images: GT box if known, else [detect] fallback
+uv run python -m models.dual_resnet18.inference --images some/folder --detections md.json  # reuse saved MegaDetector boxes
 ```
+
+For `--images`, MegaDetector's boxes are saved to `logs/runs/dual_resnet18/megadetector_<folder>.json`. The predictions CSV has one row per detected deer; `detection_rank == 0` is the image-level answer. The split CSV is optional here: without it, every image is treated as unseen.
 
 Ablations are just separate configs: copy `default.toml` to e.g. `no_month.toml`, set `use_month = false`, train, and evaluate both. The copy's outputs are automatically named `no_month_*`, so nothing is overwritten. Compare against the separate models by passing their predictions (`filename, age_pred` / `filename, antler_pred`, team label order) as `--baseline`.
 
@@ -65,7 +68,7 @@ Comparisons against the separate `resnet18` models therefore measure the whole p
 
 ## Assumptions and deviations from the handoff
 
-- **Crops come from the GT boxes.** The team ruled out off-the-shelf detectors, and the CSV boxes have `bbox_confidence` 0.95-0.99, so they very likely already are MegaDetector output. MegaDetector is only a fallback for images without a GT row. It is not a dependency (`uv add megadetector`, ask the team first), its API call in `detect.py` is untested, and `md_threshold` is untuned.
+- **Training crops come from the GT boxes; inference crops from MegaDetector v5a.** The CSV boxes are MDv5a output: on 20 test images MDv5a's top animal box matched the GT box with IoU 1.00 and identical confidence, so inference crops match training crops. MegaDetector is used only for images without a GT row (the box-free evaluation set). It runs as a subprocess (`detect.run_megadetector`) because MDv5 weights import a top-level `models` package that this repo's `models/` folder shadows. `md_threshold = 0.2` is untuned. Several detections per image give several rows (`detection_rank` 0 = highest confidence).
 - **Antler head is 2-class.** No `not_visible` labels exist, so the handoff's third class was dropped. Headless images are handled only at inference: a low-confidence antler head gives `adult_undetermined`.
 - **No masked (-1) antler labels.** Every image is ANTLERED or ANTLERLESS, so the handoff's `ignore_index` masking was removed; the antler loss is plain cross-entropy over all images.
 - **No head-visible label.** Breakdowns use `bbox_touches_edge` as a weak proxy (52.6% of images).
