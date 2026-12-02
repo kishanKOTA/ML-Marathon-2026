@@ -5,8 +5,8 @@ Input:  a trained DualResNet18 checkpoint (state_dict) + config, and either a sp
 Output: CSV, one row per crop: filename, bbox, detection_conf, crop_source, no_detection, detection_rank, month,
         label, prob, the three valid joint probabilities, raw per-head probabilities, antler_status,
         removed_mass, needs_review, age_pred, antler_pred, day_night
-        With --submission, also a Kaggle submission CSV, one row per image: filename, age_status (ADULT/YOUNG),
-        antler_status (ANTLERED/ANTLERLESS), day_night (extra prediction: night = grayscale IR crop)
+        With --submission, also a Kaggle submission CSV, one row per image: filename, antler_status
+        (ANTLERED/ANTLERLESS), age_status (ADULT/YOUNG), day_night (extra prediction: night = grayscale IR crop)
 
 How the constraint works: the two heads' probabilities are multiplied into a joint table
 [antler, age]; the antlered + young cell is always zeroed (it is biologically impossible) and the
@@ -18,6 +18,7 @@ Usage (from the repo root):
     uv run python -m models.dual_resnet18.inference --images path/to/folder --config default.toml
     uv run python -m models.dual_resnet18.inference --images path/to/folder --detections md.json  # reuse boxes
     uv run python -m models.dual_resnet18.inference --images path/to/folder --submission submission.csv
+    uv run python -m models.dual_resnet18.inference --images path/to/folder --boxes boxes.csv  # boxes given, no detector
 
 For one prediction per image, keep rows with detection_rank == 0 (the highest-confidence box).
 """
@@ -297,20 +298,20 @@ def predict(model: DualResNet18, jobs: list[dict], config: dict, device: torch.d
 
 
 def to_submission(preds: pd.DataFrame) -> pd.DataFrame:
-    """One row per image in the Kaggle submission format (Kaggle_Evaluation.md): the top detection's prediction.
+    """One row per image in the Kaggle submission format (sample_submission.csv column order), top detection.
 
     Args:
         preds: Output of predict().
 
     Returns:
-        filename, age_status (ADULT/YOUNG), antler_status (ANTLERED/ANTLERLESS), day_night (day/night).
+        filename, antler_status (ANTLERED/ANTLERLESS), age_status (ADULT/YOUNG), day_night (day/night).
     """
     top = preds[preds['detection_rank'] == 0]
     return pd.DataFrame(
         {
             'filename': top['filename'],
-            'age_status': top['age_pred'].map({ADULT: 'ADULT', YOUNG: 'YOUNG'}),
             'antler_status': top['antler_pred'].map({ANTLERLESS: 'ANTLERLESS', ANTLERED: 'ANTLERED'}),
+            'age_status': top['age_pred'].map({ADULT: 'ADULT', YOUNG: 'YOUNG'}),
             'day_night': top['day_night'],
         }
     ).reset_index(drop=True)
@@ -330,11 +331,17 @@ def main() -> None:
         '--out', type=Path, help='output CSV (default: <run_dir>/<run_name>_<split|folder>_predictions.csv)'
     )
     parser.add_argument('--submission', type=Path, help='also write the Kaggle submission CSV (one row per image)')
+    parser.add_argument(
+        '--boxes',
+        type=Path,
+        help='for --images: CSV with filename, bbox_origin_x/y, bbox_width/height, month (e.g. the competition test '
+        'CSV) used instead of the split CSV; images listed there skip MegaDetector',
+    )
     args = parser.parse_args()
     run_start = time.perf_counter()
 
     config = load_config(name=args.config)
-    split_path = ROOT / config['paths']['split']
+    split_path = args.boxes or ROOT / config['paths']['split']
     if args.images is not None and not split_path.exists():
         print(f"No split CSV at {split_path}: treating every image as unseen")
         split_df = pd.DataFrame(columns=['filename'])

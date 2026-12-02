@@ -349,7 +349,7 @@ def test_to_submission_one_row_per_image_in_kaggle_format() -> None:
         }
     )
     sub = to_submission(preds=preds)
-    assert sub.columns.tolist() == ['filename', 'age_status', 'antler_status', 'day_night']
+    assert sub.columns.tolist() == ['filename', 'antler_status', 'age_status', 'day_night']
     assert sub['filename'].tolist() == ['a.jpg', 'b.jpg', 'c.jpg']
     assert sub[['age_status', 'antler_status']].values.tolist() == [
         ['ADULT', 'ANTLERED'],

@@ -343,7 +343,7 @@ MegaDetector is ~90% of total inference time.
 
 ## Official competition metric (added 2026-12-01)
 
-The Kaggle score (`Kaggle_Evaluation.md`, implemented in `metrics/competition.py`) is **not** the per-head
+The Kaggle score (Kaggle Evaluation page, implemented in `metrics/competition.py`) is **not** the per-head
 class-1 F1 used above: age and antler status are joined into one label per image and F1 is macro-averaged over
 ADULT_ANTLERED, ADULT_ANTLERLESS, YOUNG_ANTLERLESS. A YOUNG_ANTLERED prediction is always wrong, so the joint
 constraint now matters by design (it never fired in practice). All runs rescored from their saved predictions:
