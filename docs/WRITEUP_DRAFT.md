@@ -13,7 +13,8 @@ Final numbers as of 2026-12-01.
 - **Scoring** (Kaggle Evaluation page, 150 pts): F1 x 100; additional predictions (15), ease of use (15), speed
   (10), efficiency (10), all self-reported and judged subjectively. **F1 is one macro F1 over three combined
   classes** (ADULT_ANTLERED, ADULT_ANTLERLESS, YOUNG_ANTLERLESS), per image, merged on `filename`;
-  YOUNG_ANTLERED is never correct. The evaluation set has **no bounding boxes**. `docs/PLAN.md` lists slightly
+  YOUNG_ANTLERED is never correct. The evaluation set (1410 images) **comes with a CSV of boxes and months**
+  (MegaDetector-style, one per image), but real-world use would not. `docs/PLAN.md` lists slightly
   different point splits (speed 15, ease 10); the Kaggle rubric is the one that counts.
 - **Our per-head numbers vs the official metric**: sections 2b and 4 report class-1 F1 per head (young,
   antlered), which is what we optimized. The official score of the final model is **0.789 on test** (0.788
@@ -75,8 +76,8 @@ Sources: `logs/runs/simple_cnn/default_2026-10-04_2201/metrics_default.csv`, `lo
 
 ## 3. Final pipeline (dual_resnet18)
 
-1. **Find the deer**: MegaDetector v5a (`MDV5A`), animal boxes with confidence >= 0.2. Used only for images
-   without a ground-truth box, i.e. the evaluation set.
+1. **Find the deer**: use the box from a provided CSV when there is one (training data, and the competition's
+   evaluation CSV via `--boxes`); otherwise run MegaDetector v5a (`MDV5A`, animal boxes with confidence >= 0.2).
 2. **Crop**: square window around the box (longer side x 1.15), shifted inward at image edges, padded with the
    ImageNet mean if needed; resized to **320 px** (no aspect distortion).
 3. **Month**: from the CSV, or EXIF `DateTimeOriginal` for unseen images, encoded as `[sin, cos]`.
@@ -123,7 +124,8 @@ where noted. Full tables: `models/dual_resnet18/EXPERIMENTS.md`.
 
 ## 5. Inference without ground-truth boxes
 
-- The evaluation set has no boxes, but the model is trained on box crops, so a detector is needed at inference.
+- We first assumed the evaluation set had no boxes (it turned out to ship with them). For images without boxes,
+  which is the normal case for a field tool, the model still needs a detector because it is trained on box crops.
   The team's "no off-the-shelf detectors" decision is kept for the **classifier**; MegaDetector is used only to
   locate the deer, the same role the provided CSV boxes play in training.
 - **The CSV boxes are MegaDetector v5a output**: on 20 test images, MDv5a's top animal box matched the GT box with
@@ -134,21 +136,25 @@ where noted. Full tables: `models/dual_resnet18/EXPERIMENTS.md`.
 - Engineering note: MDv5 weights import a top-level `models` package that our repo's `models/` folder shadows, so
   MegaDetector runs as a subprocess outside the repo and writes its standard batch JSON.
 - Images with no animal detection fall back to the full frame (`no_detection = True`).
+- **On the 1410 evaluation images**, the provided boxes and MegaDetector boxes give the same answers: all age and
+  1404/1410 (99.6%) antler predictions identical. The submission uses the provided boxes (~8x faster).
 
 ## 6. Speed and compute
 
-**Self-reported (as the rubric asks: total seconds for the whole dataset, all processing included).** Box-free
-pipeline on the 695 test images, 3 runs, Python start-up and model loading included:
+**Self-reported (as the rubric asks: total seconds for the whole final dataset, all processing included).**
+The submission run on the 1410 evaluation images, 3 runs, wall time of the whole command (Python start-up,
+loading, decoding, cropping, classifying, writing):
 
-| | Mean of 3 runs |
-|---|---|
-| Total wall time | **178.5 s** (190.2 / 172.0 / 173.2; run 1 cold cache) = **0.26 s/image** |
-| of which MegaDetector | 153.2 s (~86%) |
-| GPU | laptop RTX 3050 Ti, peak **1.85 GiB** of 4 GiB |
-| CPU / RAM | AMD Ryzen 7 5800H, ~1.9 cores busy on average; peak RAM **1.85 GiB** |
-| OS | Windows + WSL2 Ubuntu, Python via uv |
+| | Submission (provided boxes) | Box-free (MegaDetector), 1 run |
+|---|---|---|
+| Total wall time, 1410 images | **39.9 s** (41.8 / 39.8 / 38.0) = **0.028 s/image** | 323 s = 0.23 s/image |
+| GPU (laptop RTX 3050 Ti, 4 GiB) | peak **1.35 GiB** | peak 1.83 GiB |
+| CPU / RAM (AMD Ryzen 7 5800H, 8 cores) | ~5.6 cores busy; peak RAM **1.5 GiB** | peak RAM 1.86 GiB |
+| OS | Windows + WSL2 Ubuntu, Python via uv | |
 
-Submission files were byte-identical across the 3 runs.
+Outputs were byte-identical across the 3 runs. In the provided-box run, JPEG decoding and cropping on the CPU take
+~22 ms/image and the classifier ~2 ms; in the box-free run MegaDetector is ~86% of the time. Test-split equivalent
+(695 images, box-free): 178.5 s mean of 3 runs.
 
 Other numbers:
 
