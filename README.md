@@ -67,10 +67,12 @@ curl -L --create-dirs -o logs/runs/dual_resnet18/res_320_best.pt https://github.
 (SHA-256 `696fbf6f7993f1072ab81a35ed9c465351903d7baef6005b94e197a765188cca`; on Windows PowerShell use `curl.exe`.) Then:
 
 ```bash
-uv run python -m models.dual_resnet18.inference --config res_320.toml --images path/to/images --out predictions.csv
+uv run python -m models.dual_resnet18.inference --config res_320.toml --images path/to/images --out predictions.csv --submission submission.csv
 ```
 
-`predictions.csv` has one row per detected deer: `label` (adult_antlered / adult_antlerless / young_antlerless / adult_undetermined), `age_pred` (0 adult, 1 young), `antler_pred` (0 antlerless, 1 antlered), probabilities, and the MegaDetector box. For one answer per image, keep rows with `detection_rank == 0`. Images with no detected animal are classified on the full frame (`no_detection = True`). Details: `models/dual_resnet18/README.md`.
+`submission.csv` is the Kaggle format, one row per image: `filename`, `age_status` (ADULT/YOUNG), `antler_status` (ANTLERED/ANTLERLESS), and the extra prediction `day_night` (night = grayscale infrared image). Score it against a ground-truth CSV with the official metric: `uv run python -m metrics.competition solution.csv submission.csv`.
+
+`predictions.csv` is the detailed output, with one row per detected deer: `label` (adult_antlered / adult_antlerless / young_antlerless / adult_undetermined), `age_pred` (0 adult, 1 young), `antler_pred` (0 antlerless, 1 antlered), probabilities, and the MegaDetector box. For one answer per image, keep rows with `detection_rank == 0`. Images with no detected animal are classified on the full frame (`no_detection = True`). Details: `models/dual_resnet18/README.md`.
 
 ## Adding dependencies
 

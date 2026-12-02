@@ -4,7 +4,9 @@ Input:  a trained DualResNet18 checkpoint (state_dict) + config, and either a sp
         (GT boxes) or a folder of images (GT box if the filename is in the CSV, else the [detect] fallback)
 Output: CSV, one row per crop: filename, bbox, detection_conf, crop_source, no_detection, detection_rank, month,
         label, prob, the three valid joint probabilities, raw per-head probabilities, antler_status,
-        removed_mass, needs_review, age_pred, antler_pred
+        removed_mass, needs_review, age_pred, antler_pred, day_night
+        With --submission, also a Kaggle submission CSV, one row per image: filename, age_status (ADULT/YOUNG),
+        antler_status (ANTLERED/ANTLERLESS), day_night (extra prediction: night = grayscale IR crop)
 
 How the constraint works: the two heads' probabilities are multiplied into a joint table
 [antler, age]; the antlered + young cell is always zeroed (it is biologically impossible) and the
@@ -15,12 +17,13 @@ Usage (from the repo root):
     uv run python -m models.dual_resnet18.inference --split val
     uv run python -m models.dual_resnet18.inference --images path/to/folder --config default.toml
     uv run python -m models.dual_resnet18.inference --images path/to/folder --detections md.json  # reuse boxes
+    uv run python -m models.dual_resnet18.inference --images path/to/folder --submission submission.csv
 
 For one prediction per image, keep rows with detection_rank == 0 (the highest-confidence box).
 """
 
 import argparse  # CLI flags
-import time  # inference speed
+import time  # inference speed and total run time
 from pathlib import Path  # filesystem paths
 
 import pandas as pd  # split csv in, predictions csv out
@@ -32,6 +35,7 @@ from models.dual_resnet18.constants import (  # label conventions
     ADULT,
     ADULT_UNDETERMINED,
     ANTLER_NAMES,
+    ANTLERED,
     ANTLERLESS,
     COMBINED_NAMES,
     IMPOSSIBLE_CELL,
@@ -43,6 +47,7 @@ from models.dual_resnet18.dataset import (  # config, month encoding, eval trans
     build_crop_transform,
     checkpoint_path,
     encode_month,
+    is_grayscale,
     load_config,
     month_from_exif,
 )
@@ -125,8 +130,8 @@ class CropJobs(Dataset):
         """Number of crops."""
         return len(self.jobs)
 
-    def __getitem__(self, idx: int) -> tuple[torch.Tensor, torch.Tensor]:
-        """Return the normalized crop and month encoding for job idx."""
+    def __getitem__(self, idx: int) -> tuple[torch.Tensor, torch.Tensor, bool]:
+        """Return the normalized crop, month encoding, and whether the crop is night IR (grayscale)."""
         job = self.jobs[idx]
         image = decode_image(str(job['path']), mode=ImageReadMode.RGB)
         crop_img = crop(
@@ -137,7 +142,7 @@ class CropJobs(Dataset):
             out_size=self.data_cfg['image_size'],
         )
         month = job['month'] if self.data_cfg['use_month'] else None
-        return self.transform(crop_img), encode_month(month=month)
+        return self.transform(crop_img), encode_month(month=month), is_grayscale(image=crop_img)
 
 
 def jobs_from_split(split_df: pd.DataFrame, img_dir: Path) -> list[dict]:
@@ -249,14 +254,14 @@ def predict(model: DualResNet18, jobs: list[dict], config: dict, device: torch.d
     rows, model_seconds, timed_crops, i = [], 0.0, 0, 0
     wall_start = time.perf_counter()
     with torch.no_grad():
-        for batch_idx, (images, months) in enumerate(loader):
+        for batch_idx, (images, months, nights) in enumerate(loader):
             start = time.perf_counter()
             age_logits, antler_logits = model(images.to(device), months.to(device))
             p_age_batch, p_ant_batch = age_logits.softmax(dim=1).cpu(), antler_logits.softmax(dim=1).cpu()
             if batch_idx > 0 or len(loader) == 1:  # first batch is warm-up (CUDA init, cuDNN autotune)
                 model_seconds += time.perf_counter() - start
                 timed_crops += len(images)
-            for p_age, p_ant in zip(p_age_batch, p_ant_batch, strict=True):
+            for p_age, p_ant, night in zip(p_age_batch, p_ant_batch, nights.tolist(), strict=True):
                 job = jobs[i]
                 x, y, w, h = job['bbox']
                 pred = constrained_prediction(
@@ -279,6 +284,7 @@ def predict(model: DualResNet18, jobs: list[dict], config: dict, device: torch.d
                         'month': job['month'],
                     }
                     | pred
+                    | {'day_night': 'night' if night else 'day'}
                 )
                 i += 1
     wall_seconds = time.perf_counter() - wall_start
@@ -288,6 +294,26 @@ def predict(model: DualResNet18, jobs: list[dict], config: dict, device: torch.d
         "(decode + crop + model, excludes MegaDetector)"
     )
     return pd.DataFrame(rows)
+
+
+def to_submission(preds: pd.DataFrame) -> pd.DataFrame:
+    """One row per image in the Kaggle submission format (Kaggle_Evaluation.md): the top detection's prediction.
+
+    Args:
+        preds: Output of predict().
+
+    Returns:
+        filename, age_status (ADULT/YOUNG), antler_status (ANTLERED/ANTLERLESS), day_night (day/night).
+    """
+    top = preds[preds['detection_rank'] == 0]
+    return pd.DataFrame(
+        {
+            'filename': top['filename'],
+            'age_status': top['age_pred'].map({ADULT: 'ADULT', YOUNG: 'YOUNG'}),
+            'antler_status': top['antler_pred'].map({ANTLERLESS: 'ANTLERLESS', ANTLERED: 'ANTLERED'}),
+            'day_night': top['day_night'],
+        }
+    ).reset_index(drop=True)
 
 
 def main() -> None:
@@ -303,7 +329,9 @@ def main() -> None:
     parser.add_argument(
         '--out', type=Path, help='output CSV (default: <run_dir>/<run_name>_<split|folder>_predictions.csv)'
     )
+    parser.add_argument('--submission', type=Path, help='also write the Kaggle submission CSV (one row per image)')
     args = parser.parse_args()
+    run_start = time.perf_counter()
 
     config = load_config(name=args.config)
     split_path = ROOT / config['paths']['split']
@@ -333,6 +361,14 @@ def main() -> None:
     preds.to_csv(out, index=False)
     print(f"Wrote {len(preds)} rows to {out}")
     print(preds['label'].value_counts().to_string())
+    if args.submission is not None:
+        submission = to_submission(preds=preds)
+        args.submission.parent.mkdir(parents=True, exist_ok=True)
+        submission.to_csv(args.submission, index=False)
+        print(f"Wrote {len(submission)} images to {args.submission}")
+    n_images = preds['filename'].nunique()
+    total = time.perf_counter() - run_start
+    print(f"Total: {n_images} images in {total:.1f} s ({total / max(n_images, 1):.3f} s/image, all steps incl. loading)")
 
 
 if __name__ == '__main__':

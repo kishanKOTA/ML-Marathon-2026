@@ -17,6 +17,7 @@ import torch  # tensors
 import torch.nn.functional as F  # reference cross-entropy for dual_loss tests
 from PIL import Image  # synthetic image without EXIF
 
+from metrics.competition import compute_competition_f1  # submission must be scoreable
 from models.dual_resnet18.constants import (  # label conventions
     ANTLERED,
     ANTLERLESS,
@@ -39,8 +40,10 @@ from models.dual_resnet18.dataset import (  # under test
 )
 from models.dual_resnet18.evaluate import expected_calibration_error  # under test
 from models.dual_resnet18.inference import (  # under test
+    CropJobs,
     constrained_prediction,
     jobs_from_folder,
+    to_submission,
 )
 from models.dual_resnet18.losses import (  # under test
     dual_loss,
@@ -331,6 +334,43 @@ def test_inference_uses_same_equalize_setting_as_training() -> None:
     jobs = CropJobs(jobs=[], data_cfg={'equalize': True})
     expected = build_crop_transform(train=False, aug={}, equalize=True)(dark)
     assert torch.equal(jobs.transform(dark), expected)
+
+
+def test_to_submission_one_row_per_image_in_kaggle_format() -> None:
+    """Only rank-0 detections are kept, labels become Kaggle strings, and the result scores with the official
+    metric (a second, lower-ranked detection must not create a duplicate row)."""
+    preds = pd.DataFrame(
+        {
+            'filename': ['a.jpg', 'a.jpg', 'b.jpg', 'c.jpg'],
+            'detection_rank': [0, 1, 0, 0],
+            'age_pred': [0, 1, 1, 0],
+            'antler_pred': [1, 0, 0, 0],
+            'day_night': ['night', 'night', 'day', 'day'],
+        }
+    )
+    sub = to_submission(preds=preds)
+    assert sub.columns.tolist() == ['filename', 'age_status', 'antler_status', 'day_night']
+    assert sub['filename'].tolist() == ['a.jpg', 'b.jpg', 'c.jpg']
+    assert sub[['age_status', 'antler_status']].values.tolist() == [
+        ['ADULT', 'ANTLERED'],
+        ['YOUNG', 'ANTLERLESS'],
+        ['ADULT', 'ANTLERLESS'],
+    ]
+    truth = sub[['filename', 'age_status', 'antler_status']]
+    assert compute_competition_f1(solution=truth, submission=sub) == pytest.approx(1.0)
+
+
+def test_crop_jobs_flags_night_images(tmp_path: Path) -> None:
+    """CropJobs returns is_grayscale of the crop: a gray (IR-like) image is night, a colored one is day."""
+    torch.manual_seed(0)
+    gray = torch.randint(low=20, high=200, size=(48, 64), dtype=torch.uint8)
+    Image.fromarray(gray.numpy()).convert('RGB').save(tmp_path / 'night.png')
+    color = torch.randint(low=20, high=200, size=(48, 64, 3), dtype=torch.uint8)
+    Image.fromarray(color.numpy()).save(tmp_path / 'day.png')
+    data_cfg = {'crop_method': 'square', 'margin': 0.15, 'image_size': 32, 'use_month': False, 'equalize': False}
+    jobs = [{'path': tmp_path / name, 'bbox': (0.2, 0.2, 0.5, 0.5), 'month': None} for name in ['night.png', 'day.png']]
+    ds = CropJobs(jobs=jobs, data_cfg=data_cfg)
+    assert [ds[i][2] for i in range(2)] == [True, False]
 
 
 def _gray_and_color_crops() -> tuple[torch.Tensor, torch.Tensor]:
