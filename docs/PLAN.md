@@ -50,13 +50,18 @@ Additionally, we can try to extract additional information such as time of year/
 
 #### Evaluation {#evaluation}
 
-We will be evaluated on:
+UPDATE (2026-12-01): updated to match the current Kaggle Evaluation page, which differs from the rubric we first recorded here (speed was listed as 15 points and ease of use as 10; the metric wasn't specified). The page is the canonical version.
 
-* Accuracy measured by F1 Score \- \[100 points\]  
-* Additional predictions beyond age and antlers \- \[15 points\]  
-* Inference speed \- \[15 points\]  
-* Efficiency based on compute  \- \[10 points\]  
-* Ease of use \- \[10 points\]
+We will be evaluated on (150 points total):
+
+* Accuracy: **macro F1 over the three valid combined classes** (ADULT\_ANTLERED, ADULT\_ANTLERLESS, YOUNG\_ANTLERLESS), x 100 \- \[100 points\]. Age and antler status are joined into one label per image and matched to the ground truth by `filename`; a YOUNG\_ANTLERED prediction is always wrong. Implemented in `metrics/competition.py`.  
+* Additional predictions beyond age and antlers, useful for ecological research or management, predicted for every image \- \[15 points\]  
+* Ease of use: setup and use outside the submission, including maintainability by research software engineers (self-report successes and potential failures) \- \[15 points\]  
+* Speed: self-reported seconds to predict the entire final dataset, including all cleaning and processing \- \[10 points\]  
+* Efficiency: self-reported compute resources used for inference (CPU, memory, GPU) \- \[10 points\]  
+* Required elements met (Yes/No; missing ones may be penalized or disqualified)
+
+Submission file: one row per image with `filename`, `antler_status` (ANTLERED/ANTLERLESS), `age_status` (ADULT/YOUNG). The evaluation images come with a CSV of bounding boxes and months.
 
 We submit one Writeup as a team. We can edit and resubmit it as many times as we want before the deadline. The submission **deadline is December 2**
 
