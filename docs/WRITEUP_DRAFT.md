@@ -1,0 +1,136 @@
+# Writeup draft (Claude's version, for the team to rewrite)
+
+Source material for the Kaggle writeup. Team Rocket will write the actual writeup. This file collects the timeline,
+key decisions, assumptions, and numbers in one place, with pointers to where each comes from. Figures come later.
+
+Final numbers as of 2026-12-01.
+
+## 1. Problem and constraints
+
+- **Task**: from Snapshot Wisconsin trail-cam images, classify each deer's **age** (young = visible fawn spots;
+  adult otherwise) and **antler status** (antlered = antlers >= 3 in, longer than the ear). 4880 images with one
+  bounding box each (`Snapshot_WI-Oh_Deer_data-v2.csv`), county-level locations.
+- **Scoring** (from `docs/PLAN.md`): F1 (100), extra non-ground-truth predictions (15), inference speed (15),
+  compute efficiency (10), ease of use (10). Evaluation set has **no bounding boxes** (per the Kaggle evaluation
+  page; the page could not be read by our tools, so confirm the exact wording and submission format).
+- **Team**: 4 ML/CV beginners, ~3-5 h/week each, 2026-09-09 to 12-02. One laptop GPU (RTX 3050 Ti, 4 GiB).
+- **Data quirks** (EDA, `notebooks/`, `scripts/tag_images.py`): day images are color, night images are
+  grayscale IR; motion blur and uneven lighting are common; 52.6% of boxes touch the image edge (head may be cut
+  off); one corrupt image (`SSWI000000025575326A.jpg`) excluded, leaving 4879.
+
+## 2. Timeline
+
+| When | What | Why / outcome |
+|---|---|---|
+| 09-18 to 09-20 | Repo, uv environment, `CONTRIBUTING.md` (branches, PR size, review, agent rules) | 4 people with coding agents on one repo; keep `main` reviewable |
+| 09-20 to 09-23 | AI Use Agreement (`docs/PLAN.md`) | Use AI for planning, explanations, debugging; not for the training pipeline |
+| 09-23 | Bounding-box cropping scripts (Amanda) | First idea: classify the deer crop, not the full frame |
+| late Sept | **Decision: no off-the-shelf detectors/classifiers (YOLO, MegaDetector); hand-built PyTorch CNNs**, one tinkering axis per member | Maximize learning over leaderboard score |
+| 09-27 to 09-30 | Repo restructure, shared fetch/split scripts, dataset loading | Fixed official split (`configs/split.toml`, fingerprint `9172c7a9`): 3481 train / 703 val / 695 test |
+| 10-03 to 10-04 | Simple CNN from scratch (Lucas): 3 conv blocks + adaptive pool + linear | First end-to-end baseline |
+| ~10-12 | Simple CNN best F1 **0.48** (epoch 82) | Too weak; advice (Ryan): adapt a proven architecture |
+| 10-18 | Updated plan: day/night + visibility tags, proven architecture, preprocessing, one-at-a-time augmentation | `models/simple_cnn/README.md` |
+| 10-25 | **Decision: adapt ResNet-18**; concern that downsampling full frames to 224 px erases spots, so crop first | Raises the inference-time question: crops need a detector when no box is given |
+| 10-26 | Repo reorganized from per-member workspaces to per-model folders | Experiments are compared by model, not person |
+| 10-28 to 11-11 | Shared transforms, augmentation preview, image-size benchmark (Kishan) | |
+| 11-02 to 11-15 | Day/night tagging from pixel statistics + bbox visibility tags (Lucas) | Needed for error breakdowns: night and cut-off heads drive variance |
+| 11-03 to 11-14 | Hand-built ResNet-18 from scratch, with bbox cropping, augmentation, young class weights (Amanda) | `models/resnet18/` |
+| 11-22 | Dual-head ResNet-18 scaffold (Lucas; plumbing by Claude, model by Lucas) | One backbone, two heads, month input, antlered-young constraint |
+| late Nov | **Team waived the "no AI model code" rule** for training loops near the deadline | Finish on time; model class still hand-written |
+| 11-28 | dual_resnet18 baseline + round 1 (6 one-change experiments) + one test check | See section 4 |
+| 11-29 | Round 2: CLAHE variants, 320 px x 3 seeds, third default seed | 320 px is the only consistent gain |
+| 12-01 | 384 px run; MegaDetector wired into inference for box-free images; submission prep | See sections 4-5 |
+
+Other members' model results (simple CNN beyond 0.48, Amanda's ResNet-18) are **not in `logs/experiments.md`**;
+add them before writing the comparison.
+
+## 3. Final pipeline (dual_resnet18)
+
+1. **Find the deer**: MegaDetector v5a (`MDV5A`), animal boxes with confidence >= 0.2. Used only for images
+   without a ground-truth box, i.e. the evaluation set.
+2. **Crop**: square window around the box (longer side x 1.15), shifted inward at image edges, padded with the
+   ImageNet mean if needed; resized to **320 px** (no aspect distortion).
+3. **Month**: from the CSV, or EXIF `DateTimeOriginal` for unseen images, encoded as `[sin, cos]`.
+4. **Model** (hand-written by Lucas): ImageNet-pretrained ResNet-18 backbone + small month MLP, two linear heads
+   (age, antler), loss `L_age + L_antler` with inverse-frequency class weights.
+5. **Constraint**: head probabilities multiplied into a joint table; the impossible *antlered + young* cell is
+   zeroed and the rest renormalized. Antler head < 0.6 confident -> antler "undetermined".
+6. **Output**: one row per detected deer; `detection_rank == 0` is the image-level answer.
+
+Training: AdamW (backbone lr 1e-4, heads 1e-3, wd 1e-4), cosine schedule, backbone frozen for epochs 1-3, early
+stop on mean val macro-F1 (patience 5, max 30). Augmentation: box jitter (+/-10% shift, +/-15% scale), mild affine,
+brightness/contrast jitter 0.2, grayscale p = 0.3.
+
+## 4. What we tried (dual_resnet18) and what it showed
+
+Metric: F1 on the positive class (young, antlered). Selection on val (703 images); test (695) touched once in
+round 1 and once for the final model. Significance: paired bootstrap over images (2000 resamples) and 3 seeds
+where noted. Full tables: `models/dual_resnet18/EXPERIMENTS.md`.
+
+| Experiment | Val F1 young / antlered | Verdict |
+|---|---|---|
+| Baseline (224 px) | 0.748 / 0.736 (test 0.815 / 0.730) | Baseline |
+| Seed changes (x3) | mean F1 0.740-0.744 | Noise floor: ~0.01 overall, ~0.08 on night young |
+| No month input | 0.717 / 0.718 | Month helps a little (not significant) |
+| Global histogram equalization | 0.735 / 0.658 | Hurts antlers (significant). Rejected |
+| Grayscale aug 0.3 -> 0.6 | 0.752 / 0.672 | Hurts antlers (significant). Rejected |
+| Weight decay 0.05 | 0.769 / 0.712 (test 0.774 / 0.723) | Val gain did not replicate on test |
+| Backbone lr 3e-4 | 0.735 / 0.731 | No difference |
+| CLAHE (all / night only) | 0.745 / 0.740; 0.757 / 0.727 | No harm, no gain |
+| Global equalization, night only | 0.722 / 0.712 | Leans worse. Rejected |
+| **320 px (x3 seeds)** | **0.780 / 0.754 (mean)** | Every seed beats every 224 px seed; +0.02-0.03 per head, CI just includes 0 |
+| 384 px (batch 32 to fit GPU) | 0.719 / 0.735 | Worse than every 320 px seed (CI includes 0); confounded by batch size, 1 seed. Not adopted |
+| **Final: 320 px, test** | **test 0.825 / 0.742** (GT boxes); **0.825 / 0.739** (MegaDetector boxes) | +0.01 per head vs baseline on test (CI includes 0); second look at test |
+
+**Lessons worth stating in the writeup**
+
+- Single runs on ~700 val images can't separate effects of ~0.02 F1 from noise; the weight-decay "win" that
+  vanished on test is the concrete example.
+- Contrast preprocessing did not fix the main weakness (night fawns, young F1 ~0.57-0.69 at night vs ~0.85 by
+  day). Resolution was the only lever that helped it.
+- F1 depends on class prevalence: antler F1 looked better at night while antler accuracy was worse. Report
+  accuracy and positive counts for subgroups.
+- The antlered-young constraint almost never fires (1 of 695 test predictions): a safety net, not a gain.
+
+## 5. Inference without ground-truth boxes
+
+- The evaluation set has no boxes, but the model is trained on box crops, so a detector is needed at inference.
+  The team's "no off-the-shelf detectors" decision is kept for the **classifier**; MegaDetector is used only to
+  locate the deer, the same role the provided CSV boxes play in training.
+- **The CSV boxes are MegaDetector v5a output**: on 20 test images, MDv5a's top animal box matched the GT box with
+  IoU 1.00 and identical confidence. So MegaDetector at inference reproduces the training-time crops (no
+  train/deploy mismatch). Confirmed on the full test split: running the box-free path on all 695 test images
+  gives F1 0.825 / 0.739 vs 0.825 / 0.742 with GT boxes (694/695 antler and all age predictions identical; every
+  image got a detection, 26 got more than one).
+- Engineering note: MDv5 weights import a top-level `models` package that our repo's `models/` folder shadows, so
+  MegaDetector runs as a subprocess outside the repo and writes its standard batch JSON.
+- Images with no animal detection fall back to the full frame (`no_detection = True`).
+
+## 6. Speed and compute
+
+- Training: ~14 min (224 px), 21-38 min (320 px; final model 20.7 min) on an RTX 3050 Ti laptop GPU (4 GiB).
+- Classifier: 2.0-2.4 ms/crop forward pass (warm-up excluded); 21-26 ms/crop end-to-end (decode + crop + model,
+  decode-bound).
+- MegaDetector: ~0.19 s/image on GPU (runs at 1280 px; ~90% of total inference time), ~5 s/image on CPU.
+- 384 px at batch 64 did not fit in 4 GiB (spilled to system RAM, ~7x slower): a real compute limit.
+
+## 7. Assumptions and limitations
+
+- One deer per image in the labels; MegaDetector may find several, and we report the top one as the image answer.
+- `md_threshold = 0.2` is untuned (no labeled data without boxes to tune it on).
+- No "head visible" label: `bbox_touches_edge` is a weak proxy for a cut-off head.
+- Month is a strong cue (Jan-Apr have almost no fawns or antlered deer); it may not transfer to a test set with
+  a different seasonal mix.
+- Test was used twice (round 1 and the final model), so final test numbers are slightly optimistic.
+- Extra non-ground-truth predictions (15 pts): not implemented. Day/night is already computed from pixels
+  (`dataset.is_grayscale`) and could be reported cheaply.
+
+## 8. AI use
+
+Per the team's AI Use Agreement (`docs/PLAN.md`) and its late-November update: Claude Code generated data
+plumbing, cropping, inference, evaluation, training loops, experiment configs, and ran experiments; model classes
+were written by members. Each README states who wrote which file.
+
+---
+AI use disclaimer: Claude Code drafted this file from the repo's docs, logs, and git history. The team writes the
+actual Kaggle writeup.
