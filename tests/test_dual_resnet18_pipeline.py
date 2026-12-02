@@ -5,6 +5,7 @@ These don't need a working model. Dataset tests are skipped when the data isn't 
 Run: uv run pytest tests/test_dual_resnet18_pipeline.py
 """
 
+import json  # fake MegaDetector output
 import math  # expected sin/cos values
 import random  # seeded jitter
 from pathlib import Path  # tmp_path type hint
@@ -186,6 +187,47 @@ def test_unseen_image_full_frame_fallback(tmp_path: Path) -> None:
     jobs = jobs_from_folder(folder=tmp_path, split_df=empty, detect_cfg={'fallback': 'full_frame'})
     assert len(jobs) == 1
     assert jobs[0]['bbox'] == (0.0, 0.0, 1.0, 1.0) and jobs[0]['no_detection'] and jobs[0]['month'] is None
+
+
+def test_megadetector_json_to_jobs(tmp_path: Path) -> None:
+    """Fake MegaDetector JSON: a known image keeps its GT box; unseen images get animal boxes above the
+    threshold, highest confidence first (rank 0); person-only, below-threshold, and failed images
+    (detections null) fall back to one full-frame job with no_detection."""
+    img_dir = tmp_path / 'images'
+    img_dir.mkdir()
+    for name in ['known.jpg', 'two_deer.jpg', 'person_only.jpg', 'failed.jpg']:
+        Image.new('RGB', (64, 48)).save(img_dir / name)
+    two_deer = [
+        {'category': '1', 'conf': 0.5, 'bbox': [0.6, 0.1, 0.2, 0.2]},
+        {'category': '1', 'conf': 0.95, 'bbox': [0.1, 0.1, 0.3, 0.3]},
+        {'category': '1', 'conf': 0.1, 'bbox': [0.0, 0.0, 0.05, 0.05]},
+    ]
+    whole = [0, 0, 1, 1]
+    md = {
+        'images': [
+            {'file': str(img_dir / 'known.jpg'), 'detections': [{'category': '1', 'conf': 0.9, 'bbox': whole}]},
+            {'file': str(img_dir / 'two_deer.jpg'), 'detections': two_deer},
+            {'file': str(img_dir / 'person_only.jpg'), 'detections': [{'category': '2', 'conf': 0.99, 'bbox': whole}]},
+            {'file': str(img_dir / 'failed.jpg'), 'failure': 'Failure image access', 'detections': None},
+        ]
+    }
+    md_json = tmp_path / 'md.json'
+    md_json.write_text(json.dumps(md))
+    known_row = {'filename': 'known.jpg', 'bbox_origin_x': 0.2, 'bbox_origin_y': 0.3, 'bbox_width': 0.4}
+    split_df = pd.DataFrame([known_row | {'bbox_height': 0.5, 'month': 6}])
+    detect_cfg = {'fallback': 'megadetector', 'md_model': 'MDV5A', 'md_threshold': 0.2}
+    jobs = jobs_from_folder(folder=img_dir, split_df=split_df, detect_cfg=detect_cfg, md_json=md_json, run_md=False)
+    by_file: dict[str, list[dict]] = {}
+    for job in jobs:
+        by_file.setdefault(job['filename'], []).append(job)
+
+    assert [j['source'] for j in by_file['known.jpg']] == ['gt']
+    assert by_file['known.jpg'][0]['bbox'] == (0.2, 0.3, 0.4, 0.5) and by_file['known.jpg'][0]['month'] == 6
+    assert [(j['conf'], j['detection_rank']) for j in by_file['two_deer.jpg']] == [(0.95, 0), (0.5, 1)]
+    assert all(j['source'] == 'megadetector' and not j['no_detection'] for j in by_file['two_deer.jpg'])
+    for name in ['person_only.jpg', 'failed.jpg']:
+        assert len(by_file[name]) == 1
+        assert by_file[name][0]['source'] == 'full_frame' and by_file[name][0]['no_detection']
 
 
 CONFIG = load_config()

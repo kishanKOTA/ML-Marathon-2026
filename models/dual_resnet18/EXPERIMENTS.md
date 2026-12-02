@@ -239,8 +239,9 @@ both image-sampling and seed noise, so it is the fairest single test here.
 
 ### Costs of `res_320`
 
-- **Training**: ~1.2 min/epoch vs ~0.47 (about (320/224)^2 = 2x pixels, plus slower decoding/cropping); 21-38 min
-  per run on the RTX 3050 Ti.
+- **Training**: ~1.2 min/epoch vs ~0.47; 21-38 min per run on the RTX 3050 Ti. **Correction (final round):** most
+  of this is GPU memory overflow, not pixels. Batch 64 at 320 px fills the 4 GiB card and spills into system RAM
+  once the backbone unfreezes (see "GPU memory benchmark" below); without spilling, 320 px costs ~1.9x 224 px.
 - **Inference**: measured model time 3.1-3.5 ms/crop vs 2.9-4.3 ms at 224. Run-to-run timing noise is larger than
   the difference, so this measurement can't show the expected ~2x compute increase. Worth re-measuring properly
   (warm-up, several repeats) before it counts toward the speed score.
@@ -261,8 +262,84 @@ both image-sampling and seed noise, so it is the fairest single test here.
 
 - Look at the misclassified night fawns and October antler errors directly (skipped in round 2 so images don't
   leave the machine; a local contact-sheet script would do it).
-- If `res_320` is adopted: re-measure inference time properly, and try 384 px (memory permitting) to see if the
-  gain keeps growing.
+- ~~If `res_320` is adopted: re-measure inference time properly, and try 384 px.~~ Done in the final round.
+
+## Final round (2026-12-01): 384 px, final pick, box-free test check
+
+### `res_384` (one seed)
+
+Config `res_384.toml`: `image_size` 384 **and train batch 64 -> 32** (two changes vs default). Batch 64 did not
+raise an out-of-memory error, but on WSL it overflowed the 4 GiB GPU into shared system RAM and ran ~7x slower
+(~10 s/batch), so it was restarted at batch 32 with learning rates unchanged.
+
+| Run | Age F1 | Antler F1 | Mean | Age F1 night / day | Antler acc night | ECE age / antler | Best / run epochs | Train min |
+|---|---|---|---|---|---|---|---|---|
+| res_320 | 0.780 | 0.760 | 0.770 | 0.694 / 0.855 | 0.831 | 0.043 / 0.053 | 12 / 17 | 20.7 |
+| res_384 | 0.719 | 0.735 | 0.727 | 0.594 / 0.813 | 0.841 | 0.039 / 0.040 | 5 / 10 | 7.4 |
+
+Paired bootstrap vs res_320 (val): age [-0.125, +0.004], antler [-0.076, +0.029].
+
+- **Worse than every res_320 seed** on age F1 (and below all three default seeds), best calibration of any run.
+  Both intervals include 0, so "384 hurts" is not proven, but there is no sign the 224 -> 320 gain keeps growing.
+- **Confounded**: one seed, and batch 32 makes the val curve noisier (mean macro-F1 swung 0.77 -> 0.82 -> 0.77
+  between epochs), so early stopping fired at epoch 10 off a lucky epoch-5 peak. A fair 384 test would need
+  batch 64 (mixed precision or a bigger GPU) and 3 seeds. **Not adopted.**
+- **Train time** (7.4 min) is short because early stopping fired at epoch 10, and because batch 32 does not spill
+  GPU memory: its unfrozen epochs took 45 s, vs 81 s for res_320 at batch 64 (next section).
+
+### GPU memory benchmark: batch 64 spills at 320 px too
+
+Why were res_384's unfrozen epochs faster than res_320's? Synthetic-data benchmark (no JPEG decode), backbone
+unfrozen, full AdamW train steps, 5 warm-up + 20 timed steps, one fresh process per setting. "Device used" is
+`nvidia-smi` total (includes the CUDA context and the Windows display, ~0.9 GiB beyond PyTorch's own peak).
+
+| Image size / batch | ms per image | PyTorch peak | Device used (of 4.00 GiB) | Spills to system RAM? |
+|---|---|---|---|---|
+| 224 / 64 | 3.0 | 1.51 GiB | 2.96 GiB | no |
+| 320 / 32 | 5.7 | 1.54 GiB | 3.00 GiB | no |
+| **320 / 64 (res_320, final model)** | **41.7** | 2.90 GiB | 3.82 GiB | **yes: 7.3x slower per image** |
+| 384 / 32 (res_384) | 9.7 | 2.13 GiB | 3.79 GiB | no (near the limit) |
+| 384 / 64 | 152.9 | 4.17 GiB | 3.83 GiB | yes: 16x slower |
+
+- The "2.8 GiB peak, batch 64 still fits" note in `res_320.toml` counted only PyTorch's allocations; the CUDA
+  context and display push the card to its limit. WSL then silently pages GPU memory to system RAM instead of
+  raising an out-of-memory error.
+- Without spilling, cost scales with pixels: 320 px is ~1.9x 224 px per image ((320/224)^2 = 2.04).
+- Real epochs are slower than this benchmark (data loading, validation, partial spills), but the ordering holds:
+  res_320's unfrozen epochs (81 s) vs frozen (34 s) is the spill signature; res_384 at batch 32 shows none (45 vs 44 s).
+- **Implication for compute efficiency**: on a 4 GiB GPU, 320 px should be trained at batch 32 (~2x+ faster
+  epochs). That is a different training setup (batch size changes the optimization), so it would need its own
+  val check; the final model was not retrained.
+
+### Final pick and test check
+
+**Final model: `res_320` (seed 42)**, the best mean val F1 among the candidates (default x3, res_320 x3,
+res_384). Test was used a second time here (first in round 1), so these test numbers are slightly optimistic.
+
+| Run (test, 695 images) | Age F1 | Antler F1 | Age acc | Antler acc | Age F1 night / day | ECE age / antler |
+|---|---|---|---|---|---|---|
+| default (GT boxes) | 0.815 | 0.730 | 0.929 | 0.842 | 0.562 / 0.896 | 0.049 / 0.096 |
+| **res_320 (GT boxes)** | **0.825** | **0.742** | 0.932 | 0.849 | 0.625 / 0.910 | 0.026 / 0.066 |
+| **res_320 (MegaDetector boxes)** | **0.825** | **0.739** | | | | |
+
+Paired bootstrap on test, res_320 minus default: age [-0.036, +0.058], antler [-0.031, +0.053]. Same direction as
+val (+0.01 per head, larger on night age), not significant on its own.
+
+**Box-free check** (how the evaluation set will be run): the 695 test images were symlinked under new names so
+`inference.py --images` found no GT rows and ran MegaDetector v5a (threshold 0.2) on all of them. Image-level
+answer = `detection_rank == 0`. Every image got an animal detection (26 got more than one); top boxes match the GT
+boxes within 0.0016 (rounding), all 695 age and 694/695 antler predictions are identical to the GT-box run. **The
+CSV boxes are MDv5a output, so MegaDetector at inference loses nothing.**
+
+### Inference speed (res_320, RTX 3050 Ti laptop, batch 64)
+
+| Stage | Time |
+|---|---|
+| MegaDetector v5a (1280 px input) | ~0.19 s/image on GPU (695 images in 146 s, of which ~11 s model load); ~5 s/image on CPU |
+| Classifier forward pass (warm-up batch excluded) | 2.0-2.4 ms/crop |
+| Classifier end-to-end (JPEG decode + crop + forward) | 21-26 ms/crop (decode-bound; the inference DataLoader uses no worker processes) |
+
+MegaDetector is ~90% of total inference time.
 
 ---
 AI use disclaimer: Claude Code ran these experiments (configs, training, inference, evaluation) and drafted this
