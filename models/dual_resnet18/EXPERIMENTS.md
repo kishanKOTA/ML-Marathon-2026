@@ -239,8 +239,9 @@ both image-sampling and seed noise, so it is the fairest single test here.
 
 ### Costs of `res_320`
 
-- **Training**: ~1.2 min/epoch vs ~0.47 (about (320/224)^2 = 2x pixels, plus slower decoding/cropping); 21-38 min
-  per run on the RTX 3050 Ti.
+- **Training**: ~1.2 min/epoch vs ~0.47; 21-38 min per run on the RTX 3050 Ti. **Correction (final round):** most
+  of this is GPU memory overflow, not pixels. Batch 64 at 320 px fills the 4 GiB card and spills into system RAM
+  once the backbone unfreezes (see "GPU memory benchmark" below); without spilling, 320 px costs ~1.9x 224 px.
 - **Inference**: measured model time 3.1-3.5 ms/crop vs 2.9-4.3 ms at 224. Run-to-run timing noise is larger than
   the difference, so this measurement can't show the expected ~2x compute increase. Worth re-measuring properly
   (warm-up, several repeats) before it counts toward the speed score.
@@ -283,6 +284,32 @@ Paired bootstrap vs res_320 (val): age [-0.125, +0.004], antler [-0.076, +0.029]
 - **Confounded**: one seed, and batch 32 makes the val curve noisier (mean macro-F1 swung 0.77 -> 0.82 -> 0.77
   between epochs), so early stopping fired at epoch 10 off a lucky epoch-5 peak. A fair 384 test would need
   batch 64 (mixed precision or a bigger GPU) and 3 seeds. **Not adopted.**
+- **Train time** (7.4 min) is short because early stopping fired at epoch 10, and because batch 32 does not spill
+  GPU memory: its unfrozen epochs took 45 s, vs 81 s for res_320 at batch 64 (next section).
+
+### GPU memory benchmark: batch 64 spills at 320 px too
+
+Why were res_384's unfrozen epochs faster than res_320's? Synthetic-data benchmark (no JPEG decode), backbone
+unfrozen, full AdamW train steps, 5 warm-up + 20 timed steps, one fresh process per setting. "Device used" is
+`nvidia-smi` total (includes the CUDA context and the Windows display, ~0.9 GiB beyond PyTorch's own peak).
+
+| Image size / batch | ms per image | PyTorch peak | Device used (of 4.00 GiB) | Spills to system RAM? |
+|---|---|---|---|---|
+| 224 / 64 | 3.0 | 1.51 GiB | 2.96 GiB | no |
+| 320 / 32 | 5.7 | 1.54 GiB | 3.00 GiB | no |
+| **320 / 64 (res_320, final model)** | **41.7** | 2.90 GiB | 3.82 GiB | **yes: 7.3x slower per image** |
+| 384 / 32 (res_384) | 9.7 | 2.13 GiB | 3.79 GiB | no (near the limit) |
+| 384 / 64 | 152.9 | 4.17 GiB | 3.83 GiB | yes: 16x slower |
+
+- The "2.8 GiB peak, batch 64 still fits" note in `res_320.toml` counted only PyTorch's allocations; the CUDA
+  context and display push the card to its limit. WSL then silently pages GPU memory to system RAM instead of
+  raising an out-of-memory error.
+- Without spilling, cost scales with pixels: 320 px is ~1.9x 224 px per image ((320/224)^2 = 2.04).
+- Real epochs are slower than this benchmark (data loading, validation, partial spills), but the ordering holds:
+  res_320's unfrozen epochs (81 s) vs frozen (34 s) is the spill signature; res_384 at batch 32 shows none (45 vs 44 s).
+- **Implication for compute efficiency**: on a 4 GiB GPU, 320 px should be trained at batch 32 (~2x+ faster
+  epochs). That is a different training setup (batch size changes the optimization), so it would need its own
+  val check; the final model was not retrained.
 
 ### Final pick and test check
 
