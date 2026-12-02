@@ -383,6 +383,46 @@ including Python start-up and model loading. The 3 submission files are byte-ide
   (98.7%) agree; mixed labels at 6-7 h and 17-19 h are dawn/dusk, when cameras switch modes. Agreement with the
   split's `day_night` tag is 100%, but that tag comes from the same kind of pixel rule, so it isn't independent.
 
+## Final submission (2026-12-01): competition evaluation set
+
+1410 images (`data/submission_eval/Deer`) with the competition's `Snapshot_WI-Oh_Deer_test-v1u.csv`, which
+**does include boxes and months** (MegaDetector-style, confidence 0.950-0.989), one row per image. No labels.
+
+**How it was made** (`res_320`, the provided boxes, so MegaDetector is skipped):
+
+```bash
+uv run python -m models.dual_resnet18.inference --config res_320.toml --images data/submission_eval/Deer \
+    --boxes data/submission_eval/Snapshot_WI-Oh_Deer_test-v1u.csv --submission submission.csv
+```
+
+Output: `logs/runs/dual_resnet18/final_eval/submission.csv` (also attached to GitHub release v1.1), SHA-256
+`5b3bf4f7227ca1d9db72fc9a60b73cc77b1d87ba26e3c7b77ca65a771bb9ad8c`.
+
+**Checks**
+- 1410 rows, unique filenames, exactly the evaluation CSV's file list, no missing values; columns follow
+  `sample_submission.csv` (`filename, antler_status, age_status`) plus `day_night`. No YOUNG_ANTLERED rows.
+- The extra `day_night` column does not change the score: on the labeled test split the official metric gives
+  0.788065 with it, without it, with a clashing `day_night` column in the solution, and with shuffled columns.
+- `--boxes` reproduces the GT-box result on the labeled test split (0.7895) without running MegaDetector.
+- **Cross-check with MegaDetector** instead of the provided boxes: all 1410 age predictions and 1404/1410 (99.6%)
+  antler predictions identical; MegaDetector also found more than one animal in 58 images.
+- `day_night` vs EXIF capture hour, unambiguous hours: 817/828 (98.7%) agree (same rate as on test).
+- Predicted mix: 54.5% ADULT_ANTLERLESS, 29.9% ADULT_ANTLERED, 15.7% YOUNG_ANTLERLESS (labeled data: 50 / 30 / 20),
+  consistent with the known under-detection of young deer (mostly night fawns).
+
+**Self-reported speed and compute** (3 runs, byte-identical outputs; wall time measured by `/usr/bin/time`
+around the whole `uv run` command, so it includes Python start-up, loading, decoding, cropping, writing):
+
+| | Run 1 | Run 2 | Run 3 | Mean |
+|---|---|---|---|---|
+| Wall time, 1410 images (provided boxes) | 41.8 s | 39.8 s | 38.0 s | **39.9 s (0.028 s/image)** |
+| Peak GPU memory (RTX 3050 Ti laptop, 4 GiB) | 1.35 GiB | 1.35 GiB | 1.35 GiB | |
+| Peak RAM (largest process) / CPU | 1.49 GiB / 5.6 cores | 1.45 GiB / 5.6 | 1.44 GiB / 5.7 | |
+
+Box-free alternative (MegaDetector on all 1410 images, 1 run): 5 min 23 s wall (0.23 s/image), 1.83 GiB peak GPU,
+1.86 GiB peak RAM. The classifier itself is ~2.1 ms/crop; JPEG decoding and cropping (~22 ms/crop on CPU) dominate
+the provided-box run.
+
 ---
 AI use disclaimer: Claude Code ran these experiments (configs, training, inference, evaluation) and drafted this
 summary from the generated logs; the owner reviewed the results.
