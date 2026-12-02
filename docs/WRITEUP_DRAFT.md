@@ -108,11 +108,15 @@ where noted. Full tables: `models/dual_resnet18/EXPERIMENTS.md`.
 
 ## 6. Speed and compute
 
-- Training: ~14 min (224 px), 21-38 min (320 px; final model 20.7 min) on an RTX 3050 Ti laptop GPU (4 GiB).
+- Training: ~14 min (224 px), 21-38 min (320 px, batch 64; final model 20.7 min, inflated by memory spill, see below) on an RTX 3050 Ti laptop GPU (4 GiB).
 - Classifier: 2.0-2.4 ms/crop forward pass (warm-up excluded); 21-26 ms/crop end-to-end (decode + crop + model,
   decode-bound).
 - MegaDetector: ~0.19 s/image on GPU (runs at 1280 px; ~90% of total inference time), ~5 s/image on CPU.
-- 384 px at batch 64 did not fit in 4 GiB (spilled to system RAM, ~7x slower): a real compute limit.
+- GPU memory was the real compute limit. On WSL, overflowing the 4 GiB GPU doesn't raise an error; it silently pages
+  to system RAM. Benchmark (unfrozen train steps, synthetic data): 320 px costs 5.7 ms/image at batch 32 but
+  41.7 ms/image at batch 64 (spilling), and 384 px at batch 64 is 16x slower. So the final model's 20.7 min training
+  was inflated by spilling; without it, 320 px costs ~1.9x 224 px. Lesson: measure total device memory
+  (`nvidia-smi`), not just PyTorch's peak. Details: `models/dual_resnet18/EXPERIMENTS.md`.
 
 ## 7. Assumptions and limitations
 
