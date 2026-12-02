@@ -58,7 +58,13 @@ This project uses [uv](https://docs.astral.sh/uv/) for package management.
 
 ## Predict on new images (final model)
 
-One command: finds each deer with MegaDetector (weights download on first use, ~280 MB), crops it, and classifies age + antler status. Needs the trained checkpoint `logs/runs/dual_resnet18/res_320_best.pt`.
+One command: finds each deer with MegaDetector (weights download on first use, ~280 MB), crops it, and classifies age + antler status. First download the trained weights (45 MB, [release v1.0](https://github.com/kishanKOTA/ML-Marathon-2026/releases/tag/v1.0)) into place:
+
+```bash
+curl -L --create-dirs -o logs/runs/dual_resnet18/res_320_best.pt https://github.com/kishanKOTA/ML-Marathon-2026/releases/download/v1.0/res_320_best.pt
+```
+
+(SHA-256 `696fbf6f7993f1072ab81a35ed9c465351903d7baef6005b94e197a765188cca`; on Windows PowerShell use `curl.exe`.) Then:
 
 ```bash
 uv run python -m models.dual_resnet18.inference --config res_320.toml --images path/to/images --out predictions.csv
