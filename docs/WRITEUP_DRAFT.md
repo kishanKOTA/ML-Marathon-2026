@@ -41,8 +41,28 @@ Final numbers as of 2026-12-01.
 | 11-29 | Round 2: CLAHE variants, 320 px x 3 seeds, third default seed | 320 px is the only consistent gain |
 | 12-01 | 384 px run; MegaDetector wired into inference for box-free images; submission prep | See sections 4-5 |
 
-Other members' model results (simple CNN beyond 0.48, Amanda's ResNet-18) are **not in `logs/experiments.md`**;
-add them before writing the comparison.
+## 2b. Model comparison (val, 703 images, same split)
+
+| Model | Owner | Input | Val F1 young | Val F1 antlered | Test F1 |
+|---|---|---|---|---|---|
+| Simple CNN (3 conv blocks, from scratch) | Lucas | full frame, age only | 0.485 | - | not run |
+| ResNet-18, two separate models (`run4_cropaug`) | Amanda | bbox crop, 224 px | **0.786** | 0.736 | not run (`evaluate.py` is a stub) |
+| Dual-head ResNet-18 baseline (`default`, 3 seeds) | Lucas | square bbox crop + month, 224 px | 0.752 | 0.732 | 0.815 / 0.730 |
+| **Dual-head ResNet-18 final (`res_320`)** | Lucas | square bbox crop + month, 320 px | 0.780 | **0.760** | **0.825 / 0.742** |
+
+Sources: `logs/runs/simple_cnn/default_2026-10-04_2201/metrics_default.csv`, `logs/runs/resnet18/*_run4_cropaug_log.csv`,
+`models/dual_resnet18/EXPERIMENTS.md`. Caveats for a fair comparison:
+
+- **Both ResNet-18 models use torchvision's ImageNet-pretrained ResNet-18** (`models/resnet18/model.py:76`,
+  `models/dual_resnet18/model.py`), not a from-scratch network. "Hand-built" means the heads, wiring, and training
+  setup are ours; the backbone architecture and starting weights are torchvision's. (`models/resnet18/README.md`
+  says "trained from scratch (no pretrained weights)", which doesn't match `run4`'s config: `pretrained = true`.)
+- Amanda's numbers pick each attribute's best epoch separately on val F1 (one run each); the dual model picks one
+  epoch for both heads by mean macro-F1. Both are optimistic on val, hers slightly more so. With seed noise of
+  ~0.03 per head, **separate models and the dual model are not distinguishable on val**; the dual model's
+  advantages are one forward pass for both labels (half the inference cost) and the month input.
+- Only the dual model has test and box-free (MegaDetector) numbers. A test run for `run4` needs its
+  `evaluate.py` written (Amanda's call).
 
 ## 3. Final pipeline (dual_resnet18)
 
@@ -126,6 +146,7 @@ where noted. Full tables: `models/dual_resnet18/EXPERIMENTS.md`.
 - Month is a strong cue (Jan-Apr have almost no fawns or antlered deer); it may not transfer to a test set with
   a different seasonal mix.
 - Test was used twice (round 1 and the final model), so final test numbers are slightly optimistic.
+- Pretrained backbone: see section 2b; state it explicitly given the "no off-the-shelf" framing.
 - Extra non-ground-truth predictions (15 pts): not implemented. Day/night is already computed from pixels
   (`dataset.is_grayscale`) and could be reported cheaply.
 
