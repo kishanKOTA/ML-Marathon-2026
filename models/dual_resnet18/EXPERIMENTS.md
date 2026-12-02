@@ -261,8 +261,58 @@ both image-sampling and seed noise, so it is the fairest single test here.
 
 - Look at the misclassified night fawns and October antler errors directly (skipped in round 2 so images don't
   leave the machine; a local contact-sheet script would do it).
-- If `res_320` is adopted: re-measure inference time properly, and try 384 px (memory permitting) to see if the
-  gain keeps growing.
+- ~~If `res_320` is adopted: re-measure inference time properly, and try 384 px.~~ Done in the final round.
+
+## Final round (2026-12-01): 384 px, final pick, box-free test check
+
+### `res_384` (one seed)
+
+Config `res_384.toml`: `image_size` 384 **and train batch 64 -> 32** (two changes vs default). Batch 64 did not
+raise an out-of-memory error, but on WSL it overflowed the 4 GiB GPU into shared system RAM and ran ~7x slower
+(~10 s/batch), so it was restarted at batch 32 with learning rates unchanged.
+
+| Run | Age F1 | Antler F1 | Mean | Age F1 night / day | Antler acc night | ECE age / antler | Best / run epochs | Train min |
+|---|---|---|---|---|---|---|---|---|
+| res_320 | 0.780 | 0.760 | 0.770 | 0.694 / 0.855 | 0.831 | 0.043 / 0.053 | 12 / 17 | 20.7 |
+| res_384 | 0.719 | 0.735 | 0.727 | 0.594 / 0.813 | 0.841 | 0.039 / 0.040 | 5 / 10 | 7.4 |
+
+Paired bootstrap vs res_320 (val): age [-0.125, +0.004], antler [-0.076, +0.029].
+
+- **Worse than every res_320 seed** on age F1 (and below all three default seeds), best calibration of any run.
+  Both intervals include 0, so "384 hurts" is not proven, but there is no sign the 224 -> 320 gain keeps growing.
+- **Confounded**: one seed, and batch 32 makes the val curve noisier (mean macro-F1 swung 0.77 -> 0.82 -> 0.77
+  between epochs), so early stopping fired at epoch 10 off a lucky epoch-5 peak. A fair 384 test would need
+  batch 64 (mixed precision or a bigger GPU) and 3 seeds. **Not adopted.**
+
+### Final pick and test check
+
+**Final model: `res_320` (seed 42)**, the best mean val F1 among the candidates (default x3, res_320 x3,
+res_384). Test was used a second time here (first in round 1), so these test numbers are slightly optimistic.
+
+| Run (test, 695 images) | Age F1 | Antler F1 | Age acc | Antler acc | Age F1 night / day | ECE age / antler |
+|---|---|---|---|---|---|---|
+| default (GT boxes) | 0.815 | 0.730 | 0.929 | 0.842 | 0.562 / 0.896 | 0.049 / 0.096 |
+| **res_320 (GT boxes)** | **0.825** | **0.742** | 0.932 | 0.849 | 0.625 / 0.910 | 0.026 / 0.066 |
+| **res_320 (MegaDetector boxes)** | **0.825** | **0.739** | | | | |
+
+Paired bootstrap on test, res_320 minus default: age [-0.036, +0.058], antler [-0.031, +0.053]. Same direction as
+val (+0.01 per head, larger on night age), not significant on its own.
+
+**Box-free check** (how the evaluation set will be run): the 695 test images were symlinked under new names so
+`inference.py --images` found no GT rows and ran MegaDetector v5a (threshold 0.2) on all of them. Image-level
+answer = `detection_rank == 0`. Every image got an animal detection (26 got more than one); top boxes match the GT
+boxes within 0.0016 (rounding), all 695 age and 694/695 antler predictions are identical to the GT-box run. **The
+CSV boxes are MDv5a output, so MegaDetector at inference loses nothing.**
+
+### Inference speed (res_320, RTX 3050 Ti laptop, batch 64)
+
+| Stage | Time |
+|---|---|
+| MegaDetector v5a (1280 px input) | ~0.19 s/image on GPU (695 images in 146 s, of which ~11 s model load); ~5 s/image on CPU |
+| Classifier forward pass (warm-up batch excluded) | 2.0-2.4 ms/crop |
+| Classifier end-to-end (JPEG decode + crop + forward) | 21-26 ms/crop (decode-bound; the inference DataLoader uses no worker processes) |
+
+MegaDetector is ~90% of total inference time.
 
 ---
 AI use disclaimer: Claude Code ran these experiments (configs, training, inference, evaluation) and drafted this
