@@ -10,9 +10,14 @@ Final numbers as of 2026-12-01.
 - **Task**: from Snapshot Wisconsin trail-cam images, classify each deer's **age** (young = visible fawn spots;
   adult otherwise) and **antler status** (antlered = antlers >= 3 in, longer than the ear). 4880 images with one
   bounding box each (`Snapshot_WI-Oh_Deer_data-v2.csv`), county-level locations.
-- **Scoring** (from `docs/PLAN.md`): F1 (100), extra non-ground-truth predictions (15), inference speed (15),
-  compute efficiency (10), ease of use (10). Evaluation set has **no bounding boxes** (per the Kaggle evaluation
-  page; the page could not be read by our tools, so confirm the exact wording and submission format).
+- **Scoring** (Kaggle Evaluation page, 150 pts): F1 x 100; additional predictions (15), ease of use (15), speed
+  (10), efficiency (10), all self-reported and judged subjectively. **F1 is one macro F1 over three combined
+  classes** (ADULT_ANTLERED, ADULT_ANTLERLESS, YOUNG_ANTLERLESS), per image, merged on `filename`;
+  YOUNG_ANTLERED is never correct. The evaluation set has **no bounding boxes**. `docs/PLAN.md` lists slightly
+  different point splits (speed 15, ease 10); the Kaggle rubric is the one that counts.
+- **Our per-head numbers vs the official metric**: sections 2b and 4 report class-1 F1 per head (young,
+  antlered), which is what we optimized. The official score of the final model is **0.789 on test** (0.788
+  box-free); the ranking of all runs is the same under both (`models/dual_resnet18/EXPERIMENTS.md`).
 - **Team**: 4 ML/CV beginners, ~3-5 h/week each, 2026-09-09 to 12-02. One laptop GPU (RTX 3050 Ti, 4 GiB).
 - **Data quirks** (EDA, `notebooks/`, `scripts/tag_images.py`): day images are color, night images are
   grayscale IR; motion blur and uneven lighting are common; 52.6% of boxes touch the image edge (head may be cut
@@ -59,8 +64,12 @@ Sources: `logs/runs/simple_cnn/default_2026-10-04_2201/metrics_default.csv`, `lo
   says "trained from scratch (no pretrained weights)", which doesn't match `run4`'s config: `pretrained = true`.)
 - Amanda's numbers pick each attribute's best epoch separately on val F1 (one run each); the dual model picks one
   epoch for both heads by mean macro-F1. Both are optimistic on val, hers slightly more so. With seed noise of
-  ~0.03 per head, **separate models and the dual model are not distinguishable on val**; the dual model's
-  advantages are one forward pass for both labels (half the inference cost) and the month input.
+  ~0.03 per head, **separate models and the dual model are not distinguishable on val**.
+- **Why the dual model is the submission anyway**: the competition scores the *combined* label per image. Two
+  independent models can output YOUNG + ANTLERED, which is always wrong under the official metric; the dual
+  model's joint constraint rules it out by construction. It is also one checkpoint and one forward pass. Speed is
+  *not* the deciding factor: two 224 px passes cost about the same as one 320 px pass (similar pixel counts), and
+  the classifier is ~1% of total time next to MegaDetector.
 - Only the dual model has test and box-free (MegaDetector) numbers. A test run for `run4` needs its
   `evaluate.py` written (Amanda's call).
 
@@ -128,6 +137,21 @@ where noted. Full tables: `models/dual_resnet18/EXPERIMENTS.md`.
 
 ## 6. Speed and compute
 
+**Self-reported (as the rubric asks: total seconds for the whole dataset, all processing included).** Box-free
+pipeline on the 695 test images, 3 runs, Python start-up and model loading included:
+
+| | Mean of 3 runs |
+|---|---|
+| Total wall time | **178.5 s** (190.2 / 172.0 / 173.2; run 1 cold cache) = **0.26 s/image** |
+| of which MegaDetector | 153.2 s (~86%) |
+| GPU | laptop RTX 3050 Ti, peak **1.85 GiB** of 4 GiB |
+| CPU / RAM | AMD Ryzen 7 5800H, ~1.9 cores busy on average; peak RAM **1.85 GiB** |
+| OS | Windows + WSL2 Ubuntu, Python via uv |
+
+Submission files were byte-identical across the 3 runs.
+
+Other numbers:
+
 - Training: ~14 min (224 px), 21-38 min (320 px, batch 64; final model 20.7 min, inflated by memory spill, see below) on an RTX 3050 Ti laptop GPU (4 GiB).
 - Classifier: 2.0-2.4 ms/crop forward pass (warm-up excluded); 21-26 ms/crop end-to-end (decode + crop + model,
   decode-bound).
@@ -147,8 +171,12 @@ where noted. Full tables: `models/dual_resnet18/EXPERIMENTS.md`.
   a different seasonal mix.
 - Test was used twice (round 1 and the final model), so final test numbers are slightly optimistic.
 - Pretrained backbone: see section 2b; state it explicitly given the "no off-the-shelf" framing.
-- Extra non-ground-truth predictions (15 pts): not implemented. Day/night is already computed from pixels
-  (`dataset.is_grayscale`) and could be reported cheaply.
+- **Extra prediction: `day_night`**, for every image (night = camera in infrared mode, from the crop's pixels:
+  >= 80% of pixels have R = G = B). Ecological use: diel (day vs night) activity patterns of deer by age/antler
+  class. Accuracy check against the EXIF capture hour (independent of pixels): 370/375 (98.7%) agree in
+  unambiguous hours (0-4, 9-15, 21-23 h); dawn/dusk hours are mixed because cameras switch modes with light, not
+  clock time. It reports the camera's mode, not sun position. Cheap additions not done: deer count per image
+  (MegaDetector detections) and capture hour/date from EXIF.
 
 ## 8. AI use
 
