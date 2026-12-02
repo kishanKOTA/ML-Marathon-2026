@@ -341,6 +341,48 @@ CSV boxes are MDv5a output, so MegaDetector at inference loses nothing.**
 
 MegaDetector is ~90% of total inference time.
 
+## Official competition metric (added 2026-12-01)
+
+The Kaggle score (`Kaggle_Evaluation.md`, implemented in `metrics/competition.py`) is **not** the per-head
+class-1 F1 used above: age and antler status are joined into one label per image and F1 is macro-averaged over
+ADULT_ANTLERED, ADULT_ANTLERLESS, YOUNG_ANTLERLESS. A YOUNG_ANTLERED prediction is always wrong, so the joint
+constraint now matters by design (it never fired in practice). All runs rescored from their saved predictions:
+
+| Run | Val | Test |
+|---|---|---|
+| default / seed_2 / seed_3 | 0.754 / 0.758 / 0.761 | 0.781 (default) |
+| no_month | 0.735 | |
+| equalize / equalize_night | 0.704 / 0.735 | |
+| gray_0.6 | 0.733 | |
+| wd_0.05 | 0.749 | |
+| lr_backbone_3e-4 | 0.746 | |
+| clahe / clahe_night | 0.757 / 0.761 | |
+| **res_320** / seed_2 / seed_3 | **0.785** / 0.782 / 0.772 | **0.789** (GT boxes), **0.788** (MegaDetector boxes) |
+| res_384 | 0.755 | |
+
+The ranking is unchanged: every res_320 seed beats every default seed, and `res_320` stays the final model.
+Epochs were selected on mean per-head macro-F1, not on this metric; selecting on it directly might pick
+different epochs (not re-run). **Expected leaderboard score: ~0.79.**
+
+### Submission run on test, timed (self-reported speed and compute)
+
+The full box-free pipeline, as the evaluation set will be run: `inference --config res_320.toml --images
+<695 renamed test images> --submission submission.csv` (MegaDetector + crop + classify + write CSV), 3 runs, each
+including Python start-up and model loading. The 3 submission files are byte-identical.
+
+| | Run 1 (cold cache) | Run 2 | Run 3 | Mean |
+|---|---|---|---|---|
+| Wall time, 695 images | 190.2 s | 172.0 s | 173.2 s | **178.5 s (0.26 s/image)** |
+| of which MegaDetector (incl. ~11 s load) | 165.8 s | 147.0 s | 146.7 s | 153.2 s |
+
+- **Score of the generated submission file** (`metrics.competition`): **0.7881**.
+- **Compute**: laptop RTX 3050 Ti (4 GiB) peak **1.85 GiB** GPU memory (0.27 GiB idle baseline); AMD Ryzen 7 5800H
+  (8 cores / 16 threads), ~1.9 cores busy on average; peak RAM **1.85 GiB** (largest process); WSL2 Ubuntu.
+- **Extra prediction `day_night`** (`dataset.is_grayscale` on each crop: night = camera in infrared mode). Checked
+  against the EXIF capture hour on the 695 test images: in unambiguous hours (0-4, 9-15, 21-23 h) 370/375
+  (98.7%) agree; mixed labels at 6-7 h and 17-19 h are dawn/dusk, when cameras switch modes. Agreement with the
+  split's `day_night` tag is 100%, but that tag comes from the same kind of pixel rule, so it isn't independent.
+
 ---
 AI use disclaimer: Claude Code ran these experiments (configs, training, inference, evaluation) and drafted this
 summary from the generated logs; the owner reviewed the results.
